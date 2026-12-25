@@ -136,6 +136,7 @@ _emit_memory_strategy_defaults() {
             case "${section}" in
                 ollama)
                     echo "export OLLAMA_KEEP_ALIVE=\"5m\""
+                    echo "export OLLAMA_NUM_PARALLEL=\"1\""
                     echo "export OLLAMA_FLASH_ATTENTION=\"1\""
                     echo "export OLLAMA_MAX_LOADED_MODELS=\"1\""
                     echo "export OLLAMA_KV_CACHE_TYPE=\"q8_0\""
@@ -255,7 +256,27 @@ extract_tool_config() {
     '
 }
 
-# Updates memory strategy and synchronized tool parameters in active localai.conf
+# Lists "[section] KEY=VALUE" lines in the conf that take precedence over MEMORY_STRATEGY
+list_strategy_overrides() {
+    local conf_file="$1" section key val s
+    for section in ollama comfyui openwebui iopaint whisper; do
+        for key in $(for s in aggressive balanced performance; do _emit_memory_strategy_defaults "${s}" "${section}"; done \
+                     | sed -E 's/^export ([A-Za-z0-9_]+)=.*/\1/' | sort -u); do
+            val="$(get_config_value "${conf_file}" "${section}" "${key}")"
+            [[ -n "${val}" ]] && echo "[${section}] ${key}=${val}"
+        done
+    done
+    return 0
+}
+
+_report_strategy_overrides() {
+    local overrides; overrides="$(list_strategy_overrides "$1")"
+    [[ -z "${overrides}" ]] && return 0
+    log_warn "These explicit lines in $(basename "$1") take precedence over the profile:"
+    printf '%s\n' "${overrides}" | sed 's/^/            /'
+}
+
+# Sets MEMORY_STRATEGY in the active localai.conf
 cmd_config_profile() {
     local profile_name="${1:-}"
     if [[ -z "${profile_name}" ]]; then
@@ -263,32 +284,16 @@ cmd_config_profile() {
     fi
 
     local canonical_strategy=""
-    local ollama_keep_alive=""
-    local ollama_num_parallel=""
-    local whisper_ttl=""
-    local comfyui_extra_args=""
 
     case "${profile_name}" in
         aggressive|aggressive_release|aggressive_cleanup)
             canonical_strategy="aggressive_release"
-            ollama_keep_alive="0"
-            ollama_num_parallel="1"
-            whisper_ttl="0"
-            comfyui_extra_args="--disable-smart-memory --reserve-vram 0.6 --preview-method auto --enable-triton-backend"
             ;;
         balanced|balanced_caching)
             canonical_strategy="balanced_caching"
-            ollama_keep_alive="5m"
-            ollama_num_parallel="1"
-            whisper_ttl="300"
-            comfyui_extra_args="--reserve-vram 0.6 --preview-method auto --enable-triton-backend"
             ;;
         performance|high_performance_pinned|performance_pinned)
             canonical_strategy="high_performance_pinned"
-            ollama_keep_alive="-1"
-            ollama_num_parallel="4"
-            whisper_ttl="-1"
-            comfyui_extra_args="--highvram --preview-method auto"
             ;;
         *)
             die "Unknown memory profile: '${profile_name}'. Choose from: aggressive, balanced, performance"
@@ -308,18 +313,11 @@ cmd_config_profile() {
     local tmp_file
     tmp_file="$(mktemp "${conf_file}.tmp.XXXXXX")"
 
-    if awk \
-        -v strategy="${canonical_strategy}" \
-        -v keep_alive="${ollama_keep_alive}" \
-        -v num_parallel="${ollama_num_parallel}" \
-        -v whisper_ttl="${whisper_ttl}" \
-        -v comfy_args="${comfyui_extra_args}" '
-        /^[ \t]*MEMORY_STRATEGY=/     { print "MEMORY_STRATEGY=" strategy; next }
-        /^[ \t]*OLLAMA_KEEP_ALIVE=/   { print "OLLAMA_KEEP_ALIVE=" keep_alive; next }
-        /^[ \t]*OLLAMA_NUM_PARALLEL=/ { print "OLLAMA_NUM_PARALLEL=" num_parallel; next }
-        /^[ \t]*WHISPER_TTL=/         { print "WHISPER_TTL=" whisper_ttl; next }
-        /^[ \t]*COMFYUI_EXTRA_ARGS=/  { print "COMFYUI_EXTRA_ARGS=\"" comfy_args "\""; next }
+    if awk -v line="MEMORY_STRATEGY=${canonical_strategy}" '
+        /^[ \t]*MEMORY_(STRATEGY|MANAGEMENT_STRATEGY|PROFILE)=/ { next }
         { print }
+        /^[ \t]*\[memory\]/ && !done { print line; done = 1 }
+        END { if (!done) print "\n[memory]\n" line }
     ' "${conf_file}" > "${tmp_file}"; then
         chmod --reference="${conf_file}" "${tmp_file}" 2>/dev/null || chmod 644 "${tmp_file}" 2>/dev/null || true
         mv "${tmp_file}" "${conf_file}"
@@ -330,6 +328,8 @@ cmd_config_profile() {
 
     log_success "Memory profile updated to '${canonical_strategy}' in ${conf_file}."
     log_info    "Description: $(get_memory_strategy_description "${canonical_strategy}")"
+    _report_strategy_overrides "${conf_file}"
+    log_info    "Restart running tools to apply it."
 }
 
 # CLI handler: localai.sh config [show|profile <name>]
@@ -360,6 +360,7 @@ cmd_config() {
                 else
                     echo -e "  ${BOLD}Memory Strategy :${RESET} ${CYAN}Direct / Custom Overrides${RESET}"
                 fi
+                [[ -n "${strategy}" ]] && _report_strategy_overrides "${conf_file}"
                 echo -e "  ${BOLD}Auto Clean Stop :${RESET} ${auto_clean:-false}"
                 echo -e "  ${BOLD}Auto Drop Cache :${RESET} ${auto_drop:-false}"
             else

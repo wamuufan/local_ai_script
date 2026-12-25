@@ -43,14 +43,13 @@ cmd_doctor() {
             all_ok=false
         fi
     fi
-    _doctor_check_dep "distrobox" "Distrobox"       "curl -s https://raw.githubusercontent.com/89luca89/distrobox/main/install | sh" || all_ok=false
     _doctor_check_dep "git"       "Git"             "apt install git" || all_ok=false
     _doctor_check_dep "curl"      "curl"            "apt install curl" || all_ok=false
     _doctor_check_dep "zstd"      "zstd"            "apt install zstd" || all_ok=false
 
     printf "\n${BOLD}Optional / GPU:${RESET}\n"
     _doctor_check_dep "nvidia-smi" "nvidia-smi (GPU)"  "Install NVIDIA drivers + Container Toolkit" "true" || true
-    _doctor_check_dep "nvidia-ctk" "nvidia-ctk (Toolkit)" "Install nvidia-container-toolkit" "true" || true
+    _doctor_check_dep "nvidia-ctk" "nvidia-ctk (Toolkit)" "Needed for GPU access: install nvidia-container-toolkit" "true" || true
     _doctor_check_dep "nvcc"       "nvcc (CUDA)"        "Install CUDA toolkit" "true" || true
 
     if require_cmd nvidia-smi; then
@@ -65,7 +64,7 @@ cmd_doctor() {
         printf "  %-22s " "NVIDIA CDI spec:"
         local user_cdi="${XDG_CONFIG_HOME:-${HOME}/.config}/cdi/nvidia.yaml"
         if [[ -f "${user_cdi}" || -f "/etc/cdi/nvidia.yaml" ]]; then
-            printf "${GREEN}✓ ready (rootless CDI)${RESET}\n"
+            printf "${GREEN}✓ ready${RESET}\n"
         else
             printf "${YELLOW}⚠ not generated (install nvidia-container-toolkit)${RESET}\n"
         fi
@@ -86,13 +85,10 @@ cmd_doctor() {
     free_space="$(df -Ph "${check_dir}" 2>/dev/null | awk 'END {print $4}')" || free_space="unknown"
     printf "  %-22s ${CYAN}%s${RESET} free\n" "Available storage:" "${free_space}"
 
-    printf "\n${BOLD}Distrobox containers:${RESET}\n"
-    if require_cmd distrobox; then
-        local count
-        count="$(distrobox list --no-color 2>/dev/null | awk -F'|' 'NR>1 {gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2 ~ /^[a-zA-Z0-9_.-]+$/ && $2 != "NAME") c++} END {print c+0}')"
-        printf "  %-22s ${CYAN}%s${RESET}\n" "Total containers:" "${count}"
-    else
-        printf "  ${DIM}(distrobox not available)${RESET}\n"
+    if require_cmd podman; then
+        printf "\n${BOLD}Containers:${RESET}\n"
+        printf "  %-22s ${CYAN}%s${RESET}\n" "Managed:" "$(get_all_containers | grep -c . || true)"
+        hint_legacy_containers
     fi
 
     printf "\n"

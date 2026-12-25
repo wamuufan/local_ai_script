@@ -29,6 +29,17 @@ _format_kb() {
     fi
 }
 
+# Only removes PyTorch segments whose creating process (torch_<pid>_...) is gone
+_clean_shared_memory() {
+    container_running "$1" || return 0
+    podman exec --user "$(id -u):$(id -g)" "$1" bash -c '
+        for f in /dev/shm/torch_*; do
+            [[ -O "$f" && "$f" =~ /torch_([0-9]+)_ ]] || continue
+            [[ -d "/proc/${BASH_REMATCH[1]}" ]] || rm -f "$f"
+        done
+    ' >/dev/null 2>&1 || true
+}
+
 memory_status() {
     local target_container="${1:-}"
 
@@ -107,13 +118,11 @@ memory_status() {
         for pid_file in "${run_dir}"/*.pid; do
             [[ ! -f "${pid_file}" ]] && continue
             local tool_name; tool_name="$(basename "${pid_file}" .pid)"
-            local pid; pid="$(cat "${pid_file}" 2>/dev/null || true)"
-            [[ -z "${pid}" || ! "${pid}" =~ ^[0-9]+$ ]] && continue
-
-            if distrobox enter "${c}" -- kill -0 "${pid}" 2>/dev/null; then
+            local pid
+            if pid="$(service_pid "${c}" "${tool_name}")"; then
                 found_ai_process=true
                 local rss_kb
-                rss_kb="$(distrobox enter "${c}" -- ps -o rss= -p "${pid}" 2>/dev/null | tr -d ' ' || echo 0)"
+                rss_kb="$(container_exec "${c}" ps -o rss= -p "${pid}" 2>/dev/null | tr -d ' ' || echo 0)"
                 local rss_fmt; rss_fmt="$(_format_kb "${rss_kb}")"
                 printf "  %-16s %-12s %-8s %-14s %-12s\n" "${c}" "${tool_name}" "${pid}" "${rss_fmt}" "${GREEN}running${RESET}"
             fi
@@ -183,14 +192,8 @@ memory_clean() {
 
         for c in "${containers[@]}"; do
             # Ollama model eviction via API
-            local ollama_pid_f="${BASE_DIR}/${c}/.run/ollama.pid"
-            if [[ -f "${ollama_pid_f}" ]]; then
-                local user_env="${BASE_DIR}/${c}/.ollama/user.env"
-                local port="11434"
-                if [[ -f "${user_env}" ]]; then
-                    local p; p="$(awk -F'=' '/^[ \t]*export[ \t]+OLLAMA_HOST=/ {print $2}' "${user_env}" | tr -d '"'\'' ' | awk -F':' '{print $NF}')"
-                    [[ -n "${p}" && "${p}" =~ ^[0-9]+$ ]] && port="${p}"
-                fi
+            if service_pid "${c}" ollama >/dev/null; then
+                local port; port="$(tool_port "${c}" ollama)"
 
                 # Query running models in Ollama
                 local running_models
@@ -207,14 +210,8 @@ memory_clean() {
             fi
 
             # ComfyUI memory cleanup trigger
-            local comfy_pid_f="${BASE_DIR}/${c}/.run/comfyui.pid"
-            if [[ -f "${comfy_pid_f}" ]]; then
-                local comfy_user_env="${BASE_DIR}/${c}/.comfyui.user.env"
-                local cport="8188"
-                if [[ -f "${comfy_user_env}" ]]; then
-                    local cp; cp="$(awk -F'=' '/^[ \t]*export[ \t]+COMFYUI_PORT=/ {print $2}' "${comfy_user_env}" | tr -d '"'\'' ')"
-                    [[ -n "${cp}" && "${cp}" =~ ^[0-9]+$ ]] && cport="${cp}"
-                fi
+            if service_pid "${c}" comfyui >/dev/null; then
+                local cport; cport="$(tool_port "${c}" comfyui)"
                 # Prompt ComfyUI unload models endpoint if available
                 curl -s -X POST "http://127.0.0.1:${cport}/free" -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
                 log_info "Sent memory release signal to ComfyUI (port ${cport}) in '${c}'."
@@ -229,10 +226,7 @@ memory_clean() {
         for c in "${containers[@]}"; do
             # Clean obsolete lock files or sockets
             find "${BASE_DIR}/${c}/.run" -name "*.sock" -delete 2>/dev/null || true
-            # Clean container /dev/shm remnants
-            distrobox enter "${c}" -- bash -c "
-                rm -f /dev/shm/torch_* /dev/shm/cuda_* /dev/shm/sem.* 2>/dev/null || true
-            " 2>/dev/null || true
+            _clean_shared_memory "${c}"
         done
     fi
 
@@ -268,21 +262,20 @@ post_stop_cleanup() {
     local tool_name="$2"
 
     log_debug "Running post-stop cleanup for ${tool_name} in '${container}'..."
-    local current_user; current_user="$(id -un)"
 
-    # 1. Clean container shared memory without allocating interactive PTY
-    podman exec --user "${current_user}" "${container}" bash -c "
-        rm -f /dev/shm/torch_* /dev/shm/cuda_* /dev/shm/sem.* 2>/dev/null || true
-    " 2>/dev/null || true
+    # 1. Clean container shared memory
+    _clean_shared_memory "${container}"
 
     # 2. Check if auto memory clean on stop is enabled
+    is_managed_container "${container}" || return 0
     local active_conf
     if active_conf="$(resolve_config_file "${container}")"; then
         local auto_clean
         auto_clean="$(get_config_value "${active_conf}" "memory" "AUTO_CLEAN_ON_STOP" 2>/dev/null || echo "false")"
         if [[ "${auto_clean}" == "true" ]]; then
             log_info "Auto-clean on stop active: reclaiming VRAM/cache for '${container}'..."
-            memory_clean "${container}" --all >/dev/null 2>&1 || true
+            # In a subshell: a failed clean-up must never end the operation around it
+            ( trap - EXIT; memory_clean "${container}" --all ) >/dev/null 2>&1 || true
         fi
     fi
 

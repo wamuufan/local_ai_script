@@ -5,6 +5,19 @@
 
 set -euo pipefail
 
+TOOL_TITLE[openwebui]="Open WebUI"
+TOOL_DESC[openwebui]="Web chat interface for local LLMs"
+TOOL_PORT[openwebui]=8080
+TOOL_PORT_KEY[openwebui]=PORT
+TOOL_PATHS[openwebui]=".openwebui .openwebui.env .openwebui.user.env .webui_secret_key"
+TOOL_DATA[openwebui]=".openwebui/data .webui_secret_key"
+TOOL_VENV[openwebui]=.openwebui/.venv
+TOOL_PACKAGES[openwebui]="git curl ca-certificates procps pciutils jq ffmpeg python3 python3-venv python3-dev python3-pip build-essential"
+TOOL_PROC[openwebui]="open-webui"
+
+tool_version_openwebui() { venv_package_version "$1" openwebui open_webui; }
+latest_revision_openwebui() { _pypi_latest open-webui; }
+
 # Helper function to install or update Open WebUI and its dependencies,
 # resolving pyarrow binary wheel requirements cleanly on Python 3.14+.
 _openwebui_pip_install() {
@@ -12,7 +25,7 @@ _openwebui_pip_install() {
     local home_dir="${BASE_DIR}/${container}"
     local webui_dir="${home_dir}/.openwebui"
 
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -33,8 +46,10 @@ for sp in site.getsitepackages():
             txt = f.read()
         txt_new = re.sub(r\"(?m)^(Requires-Dist:\\s*pyarrow)==[^\\s;]+\", r\"\\1>=20.0.0\", txt)
         if txt_new != txt:
-            with open(md, \"w\", encoding=\"utf-8\") as f:
+            # Replace, never edit in place: the rollback copy may be a hard link
+            with open(md + \".new\", \"w\", encoding=\"utf-8\") as f:
                 f.write(txt_new)
+            os.replace(md + \".new\", md)
 
 reqs = []
 for r in (importlib.metadata.requires(\"open-webui\") or []):
@@ -46,6 +61,20 @@ for r in (importlib.metadata.requires(\"open-webui\") or []):
 reqs.append(\"audioop-lts\")
 cmd = [sys.executable, \"-m\", \"pip\", \"install\", \"--ignore-requires-python\"] + reqs
 subprocess.check_call(cmd)
+
+# Fail here, not at the next start, if a dependency is still missing
+from pip._vendor.packaging.requirements import Requirement
+importlib.invalidate_caches()
+missing = []
+for r in map(Requirement, reqs):
+    if r.marker and not r.marker.evaluate({\"extra\": \"\"}):
+        continue
+    try:
+        importlib.metadata.version(r.name)
+    except importlib.metadata.PackageNotFoundError:
+        missing.append(r.name)
+if missing:
+    sys.exit(\"ERROR: missing dependencies: \" + \", \".join(missing))
 '
     "
 }
@@ -60,12 +89,10 @@ install_openwebui() {
     steps_begin 4
 
     log_step "Installing system dependencies..."
-    ensure_base_packages "${container}" \
-        git curl ca-certificates procps pciutils jq ffmpeg \
-        python3 python3-venv python3-dev python3-pip build-essential
+    ensure_base_packages "${container}" ${TOOL_PACKAGES[openwebui]}
 
     log_step "Creating Python virtual environment..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         mkdir -p '${webui_dir}'
@@ -86,7 +113,7 @@ export DATA_DIR="${webui_dir}/data"
 EOF
 
     log_step "Verifying Open WebUI installation..."
-    if ! distrobox enter "${container}" -- bash -c "source '${webui_dir}/.venv/bin/activate' && command -v open-webui &>/dev/null"; then
+    if ! container_exec "${container}" bash -c "source '${webui_dir}/.venv/bin/activate' && command -v open-webui &>/dev/null"; then
         die "Open WebUI verification failed. Installation may be incomplete."
     fi
     steps_end
@@ -97,7 +124,7 @@ EOF
     log_info    "Web UI         : http://localhost:8080  (after start)"
 }
 
-is_installed_openwebui() { [[ -d "${BASE_DIR}/$1/.openwebui" || -d "${BASE_DIR}/$1/open-webui" ]]; }
+is_installed_openwebui() { [[ -x "${BASE_DIR}/$1/.openwebui/.venv/bin/open-webui" ]]; }
 
 update_openwebui() {
     local container="$1"
@@ -118,7 +145,7 @@ start_openwebui() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
     local pid_f; pid_f="$(pid_file "${container}" "openwebui")"
-    local log_f="${LOG_DIR}/${container}/openwebui.log"
+    local log_f; log_f="$(service_log_file "${container}" openwebui)"
 
     # Extract configuration from localai.conf
     local user_env="${home_dir}/.openwebui.user.env"
@@ -145,7 +172,8 @@ start_openwebui() {
         if [[ -f \"\${WEBUI_DIR}/.venv/bin/activate\" ]]; then
             source \"\${WEBUI_DIR}/.venv/bin/activate\"
         fi
-        nohup open-webui serve >> '${log_f}' 2>&1 &
+        # serve ignores the HOST and PORT variables, so pass them explicitly
+        nohup open-webui serve --host \"\${HOST:-127.0.0.1}\" --port \"\${PORT:-8080}\" >> '${log_f}' 2>&1 &
         echo \"\$!\" > '${pid_f}'
     "
 
@@ -158,15 +186,8 @@ stop_openwebui() {
 
 uninstall_openwebui() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
 
     log_header "Uninstalling Open WebUI ← ${container}"
-    stop_openwebui "${container}" || true
-
-    steps_begin 1
-    log_step "Removing Open WebUI application directory and virtualenv..."
-    run_with_spinner "Removing Open WebUI files" rm -rf "${home_dir}/.openwebui" "${home_dir}/.openwebui.env" "${home_dir}/.openwebui.user.env"
-    steps_end
-
+    run_with_spinner "Removing Open WebUI files" remove_app_files "${container}" openwebui
     log_success "Open WebUI uninstalled from '${container}'."
 }

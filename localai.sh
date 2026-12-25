@@ -6,13 +6,15 @@
 #  License : BSD 2-Clause
 #
 #  Manages isolated, modular AI development & runtime environments
-#  using Podman and Distrobox.
+#  using Podman.
 #
 #  USAGE:
 #    localai.sh container new <name>
 #    localai.sh container list
 #    localai.sh container rm <name>
 #    localai.sh install <container>:<tool>
+#    localai.sh uninstall [--purge] <container>:<tool>
+#    localai.sh list | outdated
 #    localai.sh start   <container>:<tool>
 #    localai.sh stop    <container>:<tool>
 #    localai.sh status  <container>:<tool>
@@ -35,6 +37,8 @@ source "${SCRIPT_DIR}/bin/service.sh"
 source "${SCRIPT_DIR}/bin/container.sh"
 source "${SCRIPT_DIR}/bin/doctor.sh"
 source "${SCRIPT_DIR}/bin/memory.sh"
+source "${SCRIPT_DIR}/bin/state.sh"
+source "${SCRIPT_DIR}/bin/package.sh"
 
 # Source all tool modules automatically
 if [[ -d "${SCRIPT_DIR}/bin/tools" ]]; then
@@ -75,21 +79,31 @@ _acquire_container_lock() {
     local container="$1"
     local lock_dir="${BASE_DIR}/${container}/.container.lock.d"
     mkdir -p "${BASE_DIR}/${container}"
+    # A lock whose owner is gone (crash, power loss) is stale
+    local owner; owner="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
+    if [[ -n "${owner}" && ! -d "/proc/${owner}" ]]; then
+        rm -f "${lock_dir}/pid"
+        rmdir "${lock_dir}" 2>/dev/null || true
+    fi
     if ! mkdir "${lock_dir}" 2>/dev/null; then
         die "Another install or uninstall operation is currently running on container '${container}'. If stale, remove: ${lock_dir}"
     fi
+    echo "$$" > "${lock_dir}/pid"
     _ACTIVE_LOCK_DIRS+=("${lock_dir}")
 }
 
 _release_container_lock() {
     local container="$1"
     local lock_dir="${BASE_DIR}/${container}/.container.lock.d"
+    rm -f "${lock_dir}/pid"
     rmdir "${lock_dir}" 2>/dev/null || true
 }
 
 _release_all_locks() {
     for ld in "${_ACTIVE_LOCK_DIRS[@]:-}"; do
-        [[ -d "${ld}" ]] && rmdir "${ld}" 2>/dev/null || true
+        [[ -d "${ld}" ]] || continue
+        rm -f "${ld}/pid"
+        rmdir "${ld}" 2>/dev/null || true
     done
     _ACTIVE_LOCK_DIRS=()
 }
@@ -97,14 +111,19 @@ _release_all_locks() {
 _on_interrupt() {
     log_warn "Operation interrupted by user! Cleaning up..."
     report_active_step "interrupted"
-    _release_all_locks
     stty sane 2>/dev/null || true
     exit 130
 }
 
 _on_exit() {
     local rc=$?
+    # Clean-up must run to the end, whatever failed before it
+    set +e
+    if (( rc != 0 )); then
+        notify_desktop "Could not be opened. ${_LAST_ERROR:-} Details: ${LOG_DIR}/open.log"
+    fi
     (( rc != 0 && rc != 130 )) && report_active_step "failed"
+    _pending_abort || true
     _release_all_locks
     stty sane 2>/dev/null || true
 }
@@ -166,10 +185,12 @@ _expand_container_tools() {
         local supported_tools; supported_tools="$(get_supported_tools)"
         local found_any=false
         for t in ${supported_tools}; do
-            if [[ "${mode}" == "service" && "$t" == "viewer" ]]; then
+            if [[ "${mode}" != "all" && "$t" == "viewer" ]]; then
                 continue
             fi
-            if is_tool_installed_in_container "${container}" "$t"; then
+            local st; st="$(tool_install_state "${container}" "$t")"
+            # Installs that did not finish can only be stopped, inspected or removed
+            if [[ "${st}" == "installed" || ( "${mode}" == "any" && "${st}" == "incomplete" ) ]]; then
                 found_any=true
                 result+=("$t")
             fi
@@ -197,102 +218,123 @@ _expand_container_tools() {
 }
 
 cmd_install() {
-    local LOCALAI_NO_COMFYUI_MANAGER=0
-    local LOCALAI_IGNORE_REQUIRES_PYTHON=0
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --no-install-comfyui-manager|--no-manager)
-                LOCALAI_NO_COMFYUI_MANAGER=1
-                shift
-                ;;
-            --ignore-requires-python)
-                LOCALAI_IGNORE_REQUIRES_PYTHON=1
-                shift
-                ;;
-            -*)
-                die "Unknown option for install: $1"
-                ;;
-            *)
-                break
-                ;;
+    local usage="Usage: localai.sh install [--with-mlx] [--no-install-comfyui-manager] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...> ...]"
+    export LOCALAI_NO_COMFYUI_MANAGER=0 LOCALAI_IGNORE_REQUIRES_PYTHON=0 LOCALAI_WITH_MLX=0
+    local -a targets=()
+    local arg tool
+    for arg in "$@"; do
+        case "${arg}" in
+            --with-mlx) LOCALAI_WITH_MLX=1 ;;
+            --no-install-comfyui-manager|--no-manager) LOCALAI_NO_COMFYUI_MANAGER=1 ;;
+            --ignore-requires-python) LOCALAI_IGNORE_REQUIRES_PYTHON=1 ;;
+            -*) die "Unknown option for install: ${arg}" ;;
+            *)  targets+=("${arg}") ;;
         esac
     done
-    export LOCALAI_NO_COMFYUI_MANAGER
-    export LOCALAI_IGNORE_REQUIRES_PYTHON
+    _validate_target_args "${usage}" ${targets[@]+"${targets[@]}"}
+    if [[ "${LOCALAI_WITH_MLX}" == 1 && ! " ${targets[*]//[:,]/ } " == *" ollama "* ]]; then
+        die "--with-mlx only applies to ollama, e.g.: localai.sh install --with-mlx llm:ollama"
+    fi
 
-    _validate_target_args "Usage: localai.sh install [--no-install-comfyui-manager] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...> ...]" "$@"
-
-    for arg in "$@"; do
+    for arg in "${targets[@]}"; do
         local container="${arg%%:*}"
-        local tools="${arg#*:}"
-
+        local -a tool_array=()
+        IFS=',' read -ra tool_array <<< "${arg#*:}"
         _acquire_container_lock "${container}"
-
-        IFS=',' read -ra tool_array <<< "${tools}"
         for tool in "${tool_array[@]}"; do
             tool="${tool// /}"
             [[ -z "${tool}" ]] && continue
-            if [[ "${tool}" == "all" ]]; then
-                die "'all' target is not supported for install. Please specify explicit tool names."
-            fi
-            "install_${tool}" "${container}"
+            [[ "${tool}" == "all" ]] && die "'all' target is not supported for install. Please specify explicit tool names."
+            run_install "${container}" "${tool}"
         done
         _release_container_lock "${container}"
     done
 }
 
+# Tools an uninstall target refers to; with --purge, "all" also covers tools that
+# were uninstalled earlier but whose data is still there.
+_uninstall_tools() {
+    local container="$1" tools_csv="$2" purge="$3" t
+    if [[ ",${tools_csv// /}," != *",all,"* ]]; then
+        _expand_container_tools "${container}" "${tools_csv}" all
+        return 0
+    fi
+    for t in $(get_supported_tools); do
+        if [[ "$(tool_install_state "${container}" "${t}")" != "absent" ]] \
+            || { (( purge == 1 )) && [[ -n "$(tool_all_paths "${container}" "${t}")" ]]; }; then
+            echo "${t}"
+        fi
+    done
+}
+
 cmd_uninstall() {
-    _validate_target_args "Usage: localai.sh uninstall <container>:<tool1,tool2,...> [<container2>:<tool3,...> ...]" "$@"
-
+    local usage="Usage: localai.sh uninstall [--purge [-y]] <container>:<tool1,tool2,...|all> [<container2>:<tool3,...> ...]"
+    local purge=0 yes=0 arg tool p
+    local -a targets=()
     for arg in "$@"; do
+        case "${arg}" in
+            --purge|-p) purge=1 ;;
+            -y|--yes)   yes=1 ;;
+            -*) die "Unknown option for uninstall: ${arg}" ;;
+            *)  targets+=("${arg}") ;;
+        esac
+    done
+    _validate_target_args "${usage}" ${targets[@]+"${targets[@]}"}
+
+    if (( purge == 1 )); then
+        log_warn "--purge PERMANENTLY DELETES these, including models, chats and generated files:"
+        for arg in "${targets[@]}"; do
+            local container="${arg%%:*}"
+            for tool in $(_uninstall_tools "${container}" "${arg#*:}" 1); do
+                for p in $(tool_all_paths "${container}" "${tool}"); do
+                    printf "    %-8s %s\n" "$(path_size "${container}" "${p}")" "${BASE_DIR}/${container}/${p}"
+                done
+            done
+        done
+        if (( yes == 0 )); then
+            confirm "Delete them?" || { log_info "Aborted. Nothing was deleted."; return 0; }
+        fi
+    fi
+
+    for arg in "${targets[@]}"; do
         local container="${arg%%:*}"
-        local tools="${arg#*:}"
-
         _acquire_container_lock "${container}"
-
-        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}" "all")"
-        for tool in ${expanded_tools}; do
-            [[ -z "${tool}" ]] && continue
+        for tool in $(_uninstall_tools "${container}" "${arg#*:}" "${purge}"); do
+            if [[ "${tool}" != "viewer" ]]; then
+                "stop_${tool}" "${container}" || die "${tool} is still running, so it was not uninstalled."
+            fi
             "uninstall_${tool}" "${container}"
+            if (( purge == 1 )); then purge_tool_files "${container}" "${tool}"; fi
+            state_clear "${container}" "${tool}"
+            for p in $(tool_data_paths "${container}" "${tool}"); do
+                log_info "Kept your data: ${BASE_DIR}/${container}/${p} ($(path_size "${container}" "${p}"))"
+            done
         done
         _release_container_lock "${container}"
     done
 }
 
 cmd_update() {
-    local LOCALAI_IGNORE_REQUIRES_PYTHON=0
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --ignore-requires-python)
-                LOCALAI_IGNORE_REQUIRES_PYTHON=1
-                shift
-                ;;
-            -*)
-                die "Unknown option for update: $1"
-                ;;
-            *)
-                break
-                ;;
+    local usage="Usage: localai.sh update [--force] [--ignore-requires-python] <container>:<tool1,tool2,...|all> [<container2>:<tool3,...> ...]"
+    export LOCALAI_IGNORE_REQUIRES_PYTHON=0 LOCALAI_FORCE_UPDATE=0
+    local -a targets=()
+    local arg tool
+    for arg in "$@"; do
+        case "${arg}" in
+            --ignore-requires-python) LOCALAI_IGNORE_REQUIRES_PYTHON=1 ;;
+            --force) LOCALAI_FORCE_UPDATE=1 ;;
+            -*) die "Unknown option for update: ${arg}" ;;
+            *)  targets+=("${arg}") ;;
         esac
     done
-    export LOCALAI_IGNORE_REQUIRES_PYTHON
+    _validate_target_args "${usage}" ${targets[@]+"${targets[@]}"}
 
-    _validate_target_args "Usage: localai.sh update [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...> ...]" "$@"
-
-    for arg in "$@"; do
+    for arg in "${targets[@]}"; do
         local container="${arg%%:*}"
-        local tools="${arg#*:}"
-
         _acquire_container_lock "${container}"
-
-        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}")"
+        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${arg#*:}")"
         for tool in ${expanded_tools}; do
-            [[ -z "${tool}" ]] && continue
-            if declare -f "update_${tool}" >/dev/null 2>&1; then
-                "update_${tool}" "${container}"
-            else
-                die "Update is not supported for tool '${tool}'"
-            fi
+            run_update "${container}" "${tool}"
         done
         _release_container_lock "${container}"
     done
@@ -308,7 +350,7 @@ cmd_start() {
         local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}")"
         for tool in ${expanded_tools}; do
             [[ -z "${tool}" ]] && continue
-            "start_${tool}" "${container}"
+            run_start "${container}" "${tool}"
         done
     done
 }
@@ -320,7 +362,7 @@ cmd_stop() {
         local container="${arg%%:*}"
         local tools="${arg#*:}"
 
-        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}")"
+        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}" any)"
         for tool in ${expanded_tools}; do
             [[ -z "${tool}" ]] && continue
             "stop_${tool}" "${container}"
@@ -341,7 +383,7 @@ cmd_status() {
         local container="${arg%%:*}"
         local tools="${arg#*:}"
 
-        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}")"
+        local expanded_tools; expanded_tools="$(_expand_container_tools "${container}" "${tools}" any)"
         for tool in ${expanded_tools}; do
             [[ -z "${tool}" ]] && continue
             status_service_in_container "${container}" "${tool}"
@@ -387,11 +429,11 @@ cmd_logs() {
         local container="${arg%%:*}"
         local tools="${arg#*:}"
 
-        local -a expanded_tools=($(_expand_container_tools "${container}" "${tools}"))
+        local -a expanded_tools=($(_expand_container_tools "${container}" "${tools}" any))
         for tool in "${expanded_tools[@]}"; do
             [[ -z "${tool}" ]] && continue
 
-            local log_file="${LOG_DIR}/${container}/${tool}.log"
+            local log_file; log_file="$(service_log_file "${container}" "${tool}")"
             if [[ ! -f "${log_file}" ]]; then
                 if [[ "${#expanded_tools[@]}" -gt 1 ]]; then
                     log_warn "No log file found for ${tool} in ${container} (skipping)."
@@ -431,7 +473,7 @@ cmd_restart() {
             log_info "Restarting ${tool} in '${container}'..."
             "stop_${tool}" "${container}"
             sleep 1
-            "start_${tool}" "${container}"
+            run_start "${container}" "${tool}"
         done
     done
 }
@@ -441,7 +483,7 @@ cmd_shell() {
     [[ -z "${container}" ]] && die "Usage: localai.sh shell <container>"
     assert_container_exists "${container}"
     log_info "Entering '${container}' — type 'exit' to return to host."
-    distrobox enter "${container}"
+    container_exec "${container}" bash -l
 }
 
 cmd_model() {
@@ -510,6 +552,7 @@ cmd_transcribe() {
 }
 
 cmd_open() {
+    detect_menu_launch
     local target="${1:-}"
     local extra_arg="${2:-}"
 
@@ -543,78 +586,25 @@ cmd_open() {
     assert_container_exists "${container}"
 
     if [[ -n "${tool}" ]]; then
-        local home_dir="${BASE_DIR}/${container}"
-        case "${tool}" in
-            comfyui)
-                local port="8188"
-                local user_env="${home_dir}/.comfyui.user.env"
-                if [[ -f "${user_env}" ]]; then
-                    local p; p="$(awk -F'=' '/^[ \t]*export[ \t]+COMFYUI_PORT=/ {gsub(/"/, "", $2); print $2}' "${user_env}" | tail -n 1)"
-                    [[ -n "$p" && "$p" =~ ^[0-9]+$ ]] && port="$p"
-                fi
-                url="http://localhost:${port}"
-                title="ComfyUI - LocalAI"
-                ;;
-            openwebui)
-                local port="8080"
-                local user_env="${home_dir}/.openwebui.user.env"
-                if [[ -f "${user_env}" ]]; then
-                    local p; p="$(grep -E '^export PORT=' "${user_env}" | cut -d'"' -f2 || true)"
-                    [[ -n "$p" && "$p" =~ ^[0-9]+$ ]] && port="$p"
-                fi
-                url="http://localhost:${port}"
-                title="Open WebUI - LocalAI"
-                ;;
-            iopaint)
-                local port="8082"
-                local user_env="${home_dir}/.iopaint.user.env"
-                if [[ -f "${user_env}" ]]; then
-                    local p; p="$(awk -F'=' '/^[ \t]*export[ \t]+(IOPAINT_PORT|PORT)=/ {gsub(/"/, "", $2); print $2}' "${user_env}" | tail -n 1)"
-                    [[ -n "$p" && "$p" =~ ^[0-9]+$ ]] && port="$p"
-                fi
-                url="http://localhost:${port}"
-                title="IOPaint - LocalAI"
-                ;;
-            whisper)
-                local port="8083"
-                local user_env="${home_dir}/.whisper.user.env"
-                if [[ -f "${user_env}" ]]; then
-                    local p; p="$(awk -F'=' '/^[ \t]*export[ \t]+(WHISPER_PORT|PORT)=/ {gsub(/"/, "", $2); print $2}' "${user_env}" | tail -n 1)"
-                    [[ -n "$p" && "$p" =~ ^[0-9]+$ ]] && port="$p"
-                fi
-                url="http://localhost:${port}"
-                title="Whisper - LocalAI"
-                ;;
-            ollama)
-                url="http://localhost:11434"
-                title="Ollama API - LocalAI"
-                ;;
-            viewer)
-                url="http://localhost:8188"
-                title="LocalAI App"
-                ;;
-            *)
-                die "Unknown tool '${tool}' to open. Supported tools: comfyui, openwebui, iopaint, whisper, ollama"
-                ;;
-        esac
+        _validate_tool_name "${tool}"
+        [[ -n "${TOOL_PORT[${tool}]:-}" ]] || die "'${tool}' has no page to open."
 
         # Auto-start service if it is stopped
-        if [[ "${tool}" != "viewer" ]]; then
-            local status
-            status="$(get_tool_status_in_container "${container}" "${tool}")"
-            if [[ "${status}" == "stopped" ]]; then
-                log_info "${tool} is stopped in '${container}'. Starting ${tool} first..."
-                "start_${tool}" "${container}"
-            elif [[ "${status}" == "not installed" ]]; then
-                die "${tool} is not installed in '${container}'. Install it first: localai.sh install ${container}:${tool}"
-            fi
+        if ! service_pid "${container}" "${tool}" >/dev/null; then
+            log_info "${tool} is not running in '${container}'. Starting it first..."
+            notify_desktop "Starting ${TOOL_TITLE[${tool}]:-${tool}}..."
+            run_start "${container}" "${tool}"
         fi
+        url="http://localhost:$(tool_port "${container}" "${tool}")"
+        title="${TOOL_TITLE[${tool}]:-${tool}} - LocalAI"
     fi
 
     # Ensure viewer launcher is installed
     if ! is_installed_viewer "${container}"; then
         log_info "Viewer is not installed in '${container}'. Installing automatically..."
-        install_viewer "${container}"
+        _acquire_container_lock "${container}"
+        run_install "${container}" viewer
+        _release_container_lock "${container}"
     fi
 
     local app_id="localai-${container}-viewer"
@@ -629,16 +619,19 @@ cmd_open() {
     fi
 
     log_info "Opening ${title} (${url}) in lightweight WebKitGTK window..."
-    local viewer_log="${LOG_DIR}/${container}/viewer_${tool:-app}.log"
-    mkdir -p "$(dirname "${viewer_log}")"
-    nohup distrobox enter "${container}" --no-workdir --no-tty -- bash -l -c 'exec localai-viewer "$1" "$2" "$3" "$4"' _ "${url}" "${title}" "${app_id}" "${icon_path}" >"${viewer_log}" 2>&1 &
-    disown 2>/dev/null || true
-    log_success "Window opened."
+    open_viewer_window "${container}" "${tool:-app}" "${url}" "${title}" "${app_id}" "${icon_path}"
 }
 
 
+_help_tool_list() {
+    local t port
+    for t in $(get_supported_tools); do
+        port="${TOOL_PORT[${t}]:-}"
+        printf "        ${CYAN}• %-10s${RESET} ${DIM}: %s%s${RESET}\n" "${t}" "${TOOL_DESC[${t}]:-}" "${port:+  [Port: ${port}]}"
+    done
+}
+
 cmd_help() {
-    local tools; tools="$(get_supported_tools)"
     cat <<EOF
 
 ${BOLD}${CYAN}LocalAI Environment Manager${RESET} ${DIM}v${SCRIPT_VERSION}${RESET}
@@ -649,14 +642,17 @@ ${BOLD}USAGE${RESET}
 
 ${BOLD}CONTAINER MANAGEMENT${RESET}
   ${CYAN}container new${RESET}   <name> [--cpu-only|--no-nvidia]
-      Create a new Ubuntu Distrobox container with isolated home directory
+      Create a new Ubuntu container with its own home directory
       at ~/.local/containers/<name>. (NVIDIA GPU passthrough auto-enabled if available)
 
   ${CYAN}container list${RESET}
-      List all managed containers, data directory status, and disk usage.
+      List all managed containers, GPU access, and disk usage.
+
+  ${CYAN}container migrate${RESET} <name> [-y] [--cpu-only]
+      Convert a container made by an older, Distrobox based version. Data is kept.
 
   ${CYAN}container rm${RESET}    <name> [${CYAN}-y${RESET} | ${CYAN}--yes${RESET}] [${CYAN}-p${RESET} | ${CYAN}--purge${RESET}]
-      Remove a container (distrobox rm).
+      Remove a container.
       ${DIM}-y, --yes  :${RESET} Skip interactive prompt.
       ${DIM}-p, --purge:${RESET} Permanently delete container data directory as well.
 
@@ -673,24 +669,28 @@ ${BOLD}SERVICE & TOOL MANAGEMENT${RESET}
   ${CYAN}transcribe${RESET}      <container>:whisper <file> [--lang <lang>] [--format <format>]
       Transcribe an audio file using whisper. Output saved next to original file.
 
-  ${CYAN}install${RESET}         [--no-install-comfyui-manager] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
+  ${CYAN}install${RESET}         [--with-mlx] [--no-install-comfyui-manager] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
       Install tool(s) inside container(s) (idempotent / safe to re-run).
       ${DIM}Options:${RESET}
+        ${CYAN}--with-mlx${RESET}                                    : Add Ollama's engine for NVFP4 models (NVIDIA, 1.1 GB).
         ${CYAN}--no-install-comfyui-manager${RESET}, ${CYAN}--no-manager${RESET} : Skip ComfyUI-Manager installation.
         ${CYAN}--ignore-requires-python${RESET}                      : Ignore Python version constraints during pip install.
       ${DIM}Available tools:${RESET}
-        ${CYAN}• ollama${RESET}    ${DIM}: Local LLM runtime (Llama 3, Mistral, Gemma, etc.)     [Port: 11434]${RESET}
-        ${CYAN}• comfyui${RESET}   ${DIM}: Node-based Generative AI & Stable Diffusion UI      [Port: 8188]${RESET}
-        ${CYAN}• openwebui${RESET} ${DIM}: User-friendly web UI frontend for LLMs              [Port: 8080]${RESET}
-        ${CYAN}• iopaint${RESET}   ${DIM}: AI image inpainting and object removal (LaMa, etc.) [Port: 8082]${RESET}
-        ${CYAN}• whisper${RESET}   ${DIM}: AI Speech-to-Text & Subtitles (faster-whisper)      [Port: 8083]${RESET}
-        ${CYAN}• viewer${RESET}    ${DIM}: Ultra-lightweight WebKitGTK kiosk app window        [RAM: ~45MB]${RESET}
+$(_help_tool_list)
 
-  ${CYAN}uninstall${RESET}       <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
-      Uninstall tool(s) and remove application files from container(s).
+  ${CYAN}uninstall${RESET}       [--purge [-y]] <container>:<tool1,tool2,...|all>
+      Remove tool(s) but keep models, chats and generated files.
+      ${DIM}--purge:${RESET} delete that data too (lists it and asks first; -y skips the question).
 
-  ${CYAN}update${RESET}          [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
-      Update tool(s) to their latest release inside container(s).
+  ${CYAN}list${RESET}            Show installed tools with version and state.
+  ${CYAN}info${RESET}            <tool> | <container>:<tool>
+  ${CYAN}outdated${RESET}        Show tools that have a newer upstream version.
+  ${CYAN}rollback${RESET}        [-y] <container>:<tool>
+      Return to the version before the last update (Python based tools).
+
+  ${CYAN}update${RESET}          [--force] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
+      Update tool(s) to their latest release. A failed update of a Python based
+      tool is undone automatically.
       ${DIM}Options:${RESET}
         ${CYAN}--ignore-requires-python${RESET}                      : Ignore Python version constraints during pip install.
 
@@ -714,20 +714,6 @@ ${BOLD}SERVICE & TOOL MANAGEMENT${RESET}
       Open tool UI in an ultra-lightweight, distraction-free WebKitGTK window (~45MB RAM).
       (Auto-starts tool if stopped, auto-installs viewer if missing).
 
-${BOLD}SUPPORTED TOOLS${RESET}
-  ${CYAN}ollama${RESET}          Local LLM server supporting Llama 3, Mistral, Qwen, etc.
-                  ${DIM}Default Port: 11434 | Data: ~/.local/containers/<name>/.ollama${RESET}
-  ${CYAN}comfyui${RESET}         Modular graph-based Stable Diffusion and image/video workflow UI
-                  ${DIM}Default Port: 8188  | App:  ~/.local/containers/<name>/comfyui${RESET}
-  ${CYAN}openwebui${RESET}       Self-hosted web chat UI and model management for LLMs (Ollama)
-                  ${DIM}Default Port: 8080  | App:  ~/.local/containers/<name>/.openwebui${RESET}
-  ${CYAN}iopaint${RESET}         Image inpainting & object removal tool powered by SOTA models (LaMa, etc.)
-                  ${DIM}Default Port: 8082  | App:  ~/.local/containers/<name>/iopaint${RESET}
-  ${CYAN}whisper${RESET}         Lightning-fast speech-to-text (faster-whisper) with OpenAI API compatibility
-                  ${DIM}Default Port: 8083  | App:  ~/.local/containers/<name>/whisper${RESET}
-  ${CYAN}viewer${RESET}          Ultra-lightweight native WebKitGTK app window (no address bar)
-                  ${DIM}RAM: ~45MB | Launcher: ~/.local/bin/localai-viewer${RESET}
-
 ${BOLD}CONFIGURATION & MEMORY MANAGEMENT${RESET}
   ${CYAN}config${RESET} [show|profile <name>]
       Show active localai.conf status or switch global memory profile
@@ -741,7 +727,7 @@ ${BOLD}CONFIGURATION & MEMORY MANAGEMENT${RESET}
 
 ${BOLD}SYSTEM COMMANDS${RESET}
   ${CYAN}doctor${RESET}
-      Check host system for core (podman, distrobox, git, etc.) and optional dependencies.
+      Check host system for core (podman, git, etc.) and optional dependencies.
 
   ${CYAN}version${RESET}, ${CYAN}-V${RESET}, ${CYAN}--version${RESET}
       Display script version.
@@ -811,9 +797,10 @@ main() {
                 new)    cmd_container_new  "$@" ;;
                 list)   cmd_container_list      ;;
                 rm)     cmd_container_rm    "$@" ;;
+                migrate) cmd_container_migrate "$@" ;;
                 *)
                     log_error "Unknown container sub-command: '${sub}'"
-                    log_info  "Usage: localai.sh container {new|list|rm} [args]"
+                    log_info  "Usage: localai.sh container {new|list|rm|migrate} [args]"
                     exit 1
                     ;;
             esac
@@ -821,6 +808,10 @@ main() {
         install)    cmd_install    "$@" ;;
         uninstall)  cmd_uninstall  "$@" ;;
         update)     cmd_update     "$@" ;;
+        list|ls)    cmd_list            ;;
+        info)       cmd_info       "$@" ;;
+        outdated)   cmd_outdated        ;;
+        rollback)   cmd_rollback   "$@" ;;
         start)      cmd_start      "$@" ;;
         stop)       cmd_stop       "$@" ;;
         restart)    cmd_restart    "$@" ;;

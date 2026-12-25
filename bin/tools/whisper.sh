@@ -5,6 +5,22 @@
 
 set -euo pipefail
 
+TOOL_TITLE[whisper]="Whisper"
+TOOL_DESC[whisper]="Speech-to-text and subtitles (Speaches / faster-whisper)"
+TOOL_PORT[whisper]=8083
+TOOL_PORT_KEY[whisper]=WHISPER_PORT
+TOOL_PATHS[whisper]="whisper .whisper.env .whisper.user.env"
+TOOL_DATA[whisper]="whisper/models .whisper.user.env"
+TOOL_VENV[whisper]=whisper/.venv
+TOOL_PACKAGES[whisper]="git curl ca-certificates ffmpeg procps jq python3 python3-venv python3-dev python3-pip libtcmalloc-minimal4"
+TOOL_PROC[whisper]="speaches.main"
+
+tool_version_whisper() { venv_package_version "$1" whisper speaches; }
+tool_revision_whisper() {
+    cat "${BASE_DIR}/$1/whisper/.venv"/lib/python*/site-packages/speaches-*.dist-info/direct_url.json | grep -oE '[0-9a-f]{40}' | head -n 1
+}
+latest_revision_whisper() { _github_head speaches-ai/speaches; }
+
 install_whisper() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
@@ -23,11 +39,10 @@ install_whisper() {
     steps_begin 5
 
     log_step "Installing system dependencies (ffmpeg, etc.)..."
-    ensure_base_packages "${container}" git curl ca-certificates ffmpeg procps jq \
-        python3 python3-venv python3-dev python3-pip libtcmalloc-minimal4
+    ensure_base_packages "${container}" ${TOOL_PACKAGES[whisper]}
 
     log_step "Creating Python virtual environment..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         mkdir -p '${whisper_dir}'
@@ -36,7 +51,7 @@ install_whisper() {
     "
 
     log_step "Installing Speaches (faster-whisper) and PyTorch (large download)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -74,7 +89,7 @@ EOF
     log_info "Device: ${default_device} / compute type: ${default_compute}"
 
     log_step "Verifying Whisper installation..."
-    if ! distrobox enter "${container}" -- bash -c "source '${whisper_dir}/.venv/bin/activate' && python3 -c 'import speaches' &>/dev/null"; then
+    if ! container_exec "${container}" bash -c "source '${whisper_dir}/.venv/bin/activate' && python3 -c 'import speaches' &>/dev/null"; then
         die "Speaches verification failed. Installation may be incomplete."
     fi
     steps_end
@@ -85,10 +100,7 @@ EOF
     log_info    "  localai.sh model pull ${container}:whisper Systran/faster-whisper-large-v3"
 }
 
-is_installed_whisper() {
-    local h="${BASE_DIR}/$1"
-    [[ -d "${h}/whisper" || -f "${h}/.whisper.env" ]]
-}
+is_installed_whisper() { venv_package_version "$1" whisper speaches >/dev/null; }
 
 update_whisper() {
     local container="$1"
@@ -97,7 +109,7 @@ update_whisper() {
     log_header "Updating Whisper → ${container}"
     steps_begin 2
     log_step "Upgrading speaches and huggingface_hub via pip..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -145,7 +157,7 @@ pull_model_whisper() {
     log_step "Downloading model files from HuggingFace Hub..."
     log_info "Typical sizes: small ≈ 0.5 GB, medium ≈ 1.5 GB, large-v3 ≈ 3 GB. Live progress bars follow."
     log_info "Interrupted downloads resume automatically when you re-run this command."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         source '${whisper_dir}/.venv/bin/activate'
         export HF_HOME='${whisper_dir}/models'
@@ -225,7 +237,7 @@ start_whisper() {
     local home_dir="${BASE_DIR}/${container}"
     local whisper_dir="${home_dir}/whisper"
     local pid_f; pid_f="$(pid_file "${container}" "whisper")"
-    local log_f="${LOG_DIR}/${container}/whisper.log"
+    local log_f; log_f="$(service_log_file "${container}" whisper)"
     local user_env="${home_dir}/.whisper.user.env"
 
     local saved_model_line=""
@@ -266,7 +278,7 @@ start_whisper() {
         source '${home_dir}/.whisper.user.env' 2>/dev/null || true
         source '${whisper_dir}/.venv/bin/activate'
         
-        export UVICORN_HOST=\"\${WHISPER_HOST:-0.0.0.0}\"
+        export UVICORN_HOST=\"\${WHISPER_HOST:-127.0.0.1}\"
         export UVICORN_PORT=\"\${WHISPER_PORT:-${target_port}}\"
         export WHISPER__INFERENCE_DEVICE=\"\${WHISPER_DEVICE:-\${WHISPER_DEFAULT_DEVICE}}\"
         export WHISPER__COMPUTE_TYPE=\"\${WHISPER_COMPUTE_TYPE:-\${WHISPER_DEFAULT_COMPUTE:-default}}\"
@@ -291,20 +303,9 @@ stop_whisper() {
 
 uninstall_whisper() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
 
     log_header "Uninstalling Whisper ← ${container}"
-    steps_begin 2
-    log_step "Stopping Whisper if running..."
-    stop_whisper "${container}" || true
-
-    log_step "Removing Whisper application directory and virtualenv..."
-    # Keep models directory by default to save bandwidth, unless purged
-    run_with_spinner "Deleting virtual environment and config files" \
-        rm -rf "${home_dir}/whisper/.venv" "${home_dir}/.whisper.env" "${home_dir}/.whisper.user.env"
-    steps_end
-    log_info "Note: Downloaded models in ${home_dir}/whisper/models were kept. Delete them manually if you want to free up space."
-
+    run_with_spinner "Removing Whisper files" remove_app_files "${container}" whisper
     log_success "Whisper uninstalled from '${container}'."
 }
 

@@ -5,43 +5,51 @@
 
 set -euo pipefail
 
-_validate_pid() {
-    local pid="$1" pid_f="$2"
-    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-        log_error "Invalid PID format '${pid}' in ${pid_f}. Cleaning up file."
-        rm -f "${pid_f}"
-        return 1
+_pid_ident_file() { echo "${BASE_DIR}/$1/.run/$2.id"; }
+
+_clear_pid_files() { rm -f "$(pid_file "$1" "$2")" "$(_pid_ident_file "$1" "$2")"; }
+
+# Our containers have their own PID namespace; older Distrobox ones share the host's
+_read_proc() {
+    local container="$1" pid="$2" entry="$3"
+    if [[ "$(podman inspect -f '{{.HostConfig.PidMode}}' "${container}" 2>/dev/null || true)" == "private" ]]; then
+        podman exec "${container}" cat "/proc/${pid}/${entry}" 2>/dev/null
+    else
+        cat "/proc/${pid}/${entry}" 2>/dev/null
     fi
-    return 0
 }
 
-check_and_clean_pid() {
-    local container="$1"
-    local pid_f="$2"
-    local tool_name="$3"
-    local expected_comm="${4:-}"
-    expected_comm="${expected_comm//\\|/|}"
+# "<boot id> <process start time>": unlike a bare PID this is never reused
+_process_ident() {
+    local stat rest; local -a f
+    stat="$(_read_proc "$1" "$2" stat)" || return 1
+    rest="${stat##*) }"
+    read -ra f <<< "${rest}"
+    [[ "${f[0]:-Z}" == "Z" || "${f[0]}" == "X" ]] && return 1
+    echo "$(cat /proc/sys/kernel/random/boot_id) ${f[19]}"
+}
 
-    if [[ -f "${pid_f}" ]]; then
-        local old_pid
-        old_pid="$(cat "${pid_f}" 2>/dev/null)" || { rm -f "${pid_f}"; return 0; }
-        _validate_pid "${old_pid}" "${pid_f}" || return 0
-        if distrobox enter "${container}" -- bash -c "kill -0 '${old_pid}' 2>/dev/null" 2>/dev/null; then
-            if [[ -n "${expected_comm}" ]]; then
-                if ! distrobox enter "${container}" -- bash -c "ps -p '${old_pid}' -o comm= 2>/dev/null | grep -qiE '${expected_comm}'"; then
-                    log_info "Stale PID file found (PID ${old_pid} does not match '${expected_comm}'), cleaning up..."
-                    rm -f "${pid_f}"
-                    return 0
-                fi
-            fi
-            log_warn "${tool_name} is already running (PID ${old_pid}) in '${container}'."
-            return 1
-        else
-            log_info "Stale PID file found, cleaning up..."
-            rm -f "${pid_f}"
-        fi
+# Prints the PID of a tool's service only if that process is really ours.
+service_pid() {
+    local container="$1" tool="${2,,}" pid_f ident_f pid ident
+    pid_f="$(pid_file "${container}" "${tool}")"
+    ident_f="$(_pid_ident_file "${container}" "${tool}")"
+    [[ -f "${pid_f}" ]] || return 1
+    pid="$(cat "${pid_f}" 2>/dev/null || true)"
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    ident="$(_process_ident "${container}" "${pid}")" || return 1
+    if [[ -f "${ident_f}" ]]; then
+        [[ "$(cat "${ident_f}")" == "${ident}" ]] || return 1
+    else
+        # PID file from an older version: must be from this boot and look like the tool
+        local btime written cmdline
+        btime="$(awk '/^btime/ {print $2}' /proc/stat)"
+        written="$(stat -c %Y "${pid_f}")"
+        (( written >= btime )) || return 1
+        cmdline="$(_read_proc "${container}" "${pid}" cmdline | tr '\0' ' ')" || return 1
+        [[ "${cmdline}" =~ ${TOOL_PROC[${tool}]:-${tool}} ]] || return 1
     fi
-    return 0
+    echo "${pid}"
 }
 
 rotate_log_file() {
@@ -72,16 +80,22 @@ start_service_in_container() {
     local health_url="${7:-http://localhost:${target_port}}"
 
     assert_container_exists "${container}"
-    ensure_nvidia_host_ready
 
     local home_dir="${BASE_DIR}/${container}"
     local pid_f; pid_f="$(pid_file "${container}" "${tool_name,,}")"
-    local log_f="${LOG_DIR}/${container}/${tool_name,,}.log"
+    local log_f; log_f="$(service_log_file "${container}" "${tool_name}")"
 
-    mkdir -p "${home_dir}/.run" "${LOG_DIR}/${container}"
+    mkdir -p "${home_dir}/.run"
+    ensure_service_log_dir "${container}"
+    ensure_container_running "${container}" || return 1
     rotate_log_file "${log_f}"
 
-    check_and_clean_pid "${container}" "${pid_f}" "${tool_name}" "${expected_comm}" || return 0
+    local running_pid
+    if running_pid="$(service_pid "${container}" "${tool_name}")"; then
+        log_warn "${tool_name} is already running (PID ${running_pid}) in '${container}'."
+        return 0
+    fi
+    _clear_pid_files "${container}" "${tool_name,,}"
 
     if [[ -n "${target_port}" ]] && is_port_in_use "${target_port}"; then
         log_error "Port ${target_port} is already in use on host!"
@@ -90,25 +104,10 @@ start_service_in_container() {
     fi
 
     log_action "Starting ${tool_name} in '${container}' (background)..."
-    local current_user; current_user="$(id -un)"
-
-    # Ensure container is running and initialized before detached exec
-    if [[ "$(podman inspect -f '{{.State.Running}}' "${container}" 2>/dev/null || true)" != "true" ]]; then
-        log_info "Container '${container}' is stopped. Starting container first..."
-        if ! distrobox enter "${container}" -- true; then
-            log_error "Failed to initialize container '${container}'."
-            return 1
-        fi
-    fi
-
-    # Launch in true detached daemon mode via podman exec -d to prevent session termination
-    if ! podman exec -d --user "${current_user}" --env "HOME=${home_dir}" --workdir "${home_dir}" "${container}" bash -c "${start_script}" 2>/dev/null; then
-        log_debug "podman exec -d failed; falling back to distrobox enter with setsid..."
-        if ! distrobox enter "${container}" -- bash -c "${start_script}"; then
-            log_error "${tool_name} failed to start or stopped immediately. Check logs: ${log_f}"
-            rm -f "${pid_f}"
-            return 1
-        fi
+    # Detached: the service keeps running after this script and terminal are gone
+    if ! podman exec -d --user "$(id -u):$(id -g)" --workdir "${home_dir}" "${container}" bash -c "${start_script}" >/dev/null; then
+        log_error "${tool_name} could not be started in '${container}'."
+        return 1
     fi
 
     local pid=""
@@ -121,6 +120,8 @@ start_service_in_container() {
     done
 
     if [[ -n "${pid}" ]]; then
+        local ident_f; ident_f="$(_pid_ident_file "${container}" "${tool_name,,}")"
+        _process_ident "${container}" "${pid}" > "${ident_f}" || rm -f "${ident_f}"
         log_info "Process launched (PID ${pid}). Logs: ${log_f}"
         if [[ -n "${target_port}" ]]; then
             local wrc=0
@@ -161,6 +162,12 @@ _show_log_tail() {
     fi
 }
 
+_signal_service() {
+    local container="$1" pid="$2" sig="$3"
+    podman exec --user "$(id -u):$(id -g)" "${container}" \
+        bash -c "pkill -${sig} -P '${pid}'; kill -${sig} '${pid}'" >/dev/null 2>&1 || true
+}
+
 stop_service_in_container() {
     local container="$1"
     local tool_name="$2"
@@ -168,123 +175,95 @@ stop_service_in_container() {
     local pid_f; pid_f="$(pid_file "${container}" "${tool_name}")"
 
     if [[ ! -f "${pid_f}" ]]; then
-        log_warn "No PID file found for ${tool_name} in '${container}'. Is it running?"
+        log_info "${tool_name} is not running in '${container}'."
         return 0
     fi
 
     local pid
-    pid="$(cat "${pid_f}" 2>/dev/null || echo "")"
-    _validate_pid "${pid}" "${pid_f}" || return 0
+    if ! pid="$(service_pid "${container}" "${tool_name}")"; then
+        log_info "${tool_name} is not running in '${container}' (removed a stale PID file)."
+        _clear_pid_files "${container}" "${tool_name}"
+        return 0
+    fi
 
     log_action "Stopping ${tool_name} (PID ${pid}) in '${container}' (graceful timeout: ${timeout}s)..."
     log_to_file "SERVICE_STOP" "Initiating stop sequence for ${tool_name} (PID ${pid}) in container '${container}'"
 
-    local current_user; current_user="$(id -un)"
-    local stop_rc=0
-    # Execute non-interactive stop sequence via podman to avoid PTY/TTY corruption
-    if ! podman exec --user "${current_user}" "${container}" bash -c "
-        if kill -0 '${pid}' 2>/dev/null; then
-            pkill -P '${pid}' 2>/dev/null || true
-            kill -TERM '${pid}' 2>/dev/null || true
-            echo '     Sent SIGTERM to ${tool_name} and child processes, waiting for exit...'
-            for (( i = 1; i <= ${timeout} * 2; i++ )); do
-                if ! kill -0 '${pid}' 2>/dev/null; then
-                    echo \"     ${tool_name} stopped gracefully after \$(( (i + 1) / 2 ))s.\"
-                    exit 0
-                fi
-                if (( i % 6 == 0 )); then
-                    echo \"     ...still shutting down (\$(( i / 2 ))s / ${timeout}s)\"
-                fi
-                sleep 0.5
-            done
-            echo '     Graceful timeout reached — sending SIGKILL...'
-            pkill -9 -P '${pid}' 2>/dev/null || true
-            kill -KILL '${pid}' 2>/dev/null && echo '     Forced kill after timeout.'
-        else
-            echo '     ${tool_name} process not running.'
-        fi
-    " 2>/dev/null; then
-        stop_rc=$?
+    _signal_service "${container}" "${pid}" TERM
+    local i
+    for (( i = 0; i < timeout * 2; i++ )); do
+        service_pid "${container}" "${tool_name}" >/dev/null || break
+        sleep 0.5
+    done
+    if service_pid "${container}" "${tool_name}" >/dev/null; then
+        log_info "Graceful timeout reached — sending SIGKILL..."
+        _signal_service "${container}" "${pid}" KILL
+        sleep 1
     fi
 
-    # Quiet verification without leaking stderr
-    if kill -0 "${pid}" 2>/dev/null || podman exec --user "${current_user}" "${container}" bash -c "kill -0 '${pid}' 2>/dev/null"; then
+    stty sane 2>/dev/null || true
+    if service_pid "${container}" "${tool_name}" >/dev/null; then
         log_error "Failed to stop ${tool_name} (PID ${pid}) in '${container}'."
-        stty sane 2>/dev/null || true
         return 1
-    else
-        rm -f "${pid_f}"
-        log_success "${tool_name} stopped."
-        log_to_file "SERVICE_STOPPED" "${tool_name} in '${container}' stopped successfully."
-        if declare -f post_stop_cleanup >/dev/null 2>&1; then
-            post_stop_cleanup "${container}" "${tool_name}"
-        fi
-        stty sane 2>/dev/null || true
+    fi
+    _clear_pid_files "${container}" "${tool_name}"
+    log_success "${tool_name} stopped."
+    log_to_file "SERVICE_STOPPED" "${tool_name} in '${container}' stopped successfully."
+    if declare -f post_stop_cleanup >/dev/null 2>&1; then
+        post_stop_cleanup "${container}" "${tool_name}"
     fi
 }
 
 status_service_in_container() {
-    local container="$1"
-    local tool_name="$2"
-    local pid_f; pid_f="$(pid_file "${container}" "${tool_name}")"
-
+    local container="$1" tool_name="$2" st
     log_header "Status: ${tool_name} in container '${container}'"
-
-    if [[ -f "${pid_f}" ]]; then
-        local pid
-        pid="$(cat "${pid_f}" 2>/dev/null || echo "")"
-        _validate_pid "${pid}" "${pid_f}" || return 0
-
-        if distrobox enter "${container}" -- bash -c "kill -0 '${pid}' 2>/dev/null" 2>/dev/null; then
-            log_success "${tool_name} is RUNNING (PID ${pid})."
-            log_info    "PID File: ${pid_f}"
-            return 0
-        else
-            log_warn "${tool_name} PID file exists (${pid}) but process is NOT running (stale PID). Cleaning up..."
-            rm -f "${pid_f}"
-            return 0
-        fi
-    else
-        log_info "${tool_name} is STOPPED."
-        return 0
-    fi
+    st="$(get_tool_status_in_container "${container}" "${tool_name}")"
+    case "${st}" in
+        running*)   log_success "${tool_name} is ${st}." ;;
+        incomplete) log_warn "${tool_name} is only partly installed. Repair it with: localai.sh install ${container}:${tool_name}" ;;
+        *)          log_info "${tool_name} is ${st}." ;;
+    esac
 }
 
-is_tool_installed_in_container() {
-    local container="$1" tool="$2"
-    local hook="is_installed_${tool,,}"
+# Are the tool's files in place? (says nothing about whether the install finished)
+is_tool_present() {
+    local container="$1" tool="${2,,}"
+    local hook="is_installed_${tool}"
     if declare -f "${hook}" >/dev/null 2>&1; then
         "${hook}" "${container}"
         return $?
     fi
     local home_dir="${BASE_DIR}/${container}"
-    local tool_l="${tool,,}"
-    [[ -d "${home_dir}/.${tool_l}" || -d "${home_dir}/${tool_l}" || -f "${home_dir}/.${tool_l}.env" ]]
+    [[ -d "${home_dir}/.${tool}" || -d "${home_dir}/${tool}" || -f "${home_dir}/.${tool}.env" ]]
 }
 
+# Echoes: running (PID n) | stopped | incomplete | not installed
 get_tool_status_in_container() {
-    local container="$1"
-    local tool_name="$2"
-
-    if ! is_tool_installed_in_container "${container}" "${tool_name}"; then
-        echo "not installed"
+    local container="$1" tool="$2" pid
+    if pid="$(service_pid "${container}" "${tool}")"; then
+        echo "running (PID ${pid})"
         return 0
     fi
+    case "$(tool_install_state "${container}" "${tool}")" in
+        installed)  echo "stopped" ;;
+        incomplete) echo "incomplete" ;;
+        *)          echo "not installed" ;;
+    esac
+}
 
-    local pid_f; pid_f="$(pid_file "${container}" "${tool_name}")"
-
-    if [[ -f "${pid_f}" ]]; then
-        local pid
-        pid="$(cat "${pid_f}" 2>/dev/null || echo "")"
-        if [[ "$pid" =~ ^[0-9]+$ ]]; then
-            # Fast check on shared host PID namespace first (avoids podman lock contention)
-            if kill -0 "${pid}" 2>/dev/null || distrobox enter "${container}" -- bash -c "kill -0 '${pid}' 2>/dev/null" 2>/dev/null; then
-                echo "running (PID ${pid})"
-                return 0
-            fi
-        fi
+# Port of a tool: the running service's own setting, otherwise localai.conf
+tool_port() {
+    local container="$1" tool="$2" env_f settings="" conf val
+    env_f="${BASE_DIR}/${container}/${TOOL_ENV[${tool}]:-.${tool}.user.env}"
+    if [[ -f "${env_f}" ]] && service_pid "${container}" "${tool}" >/dev/null; then
+        settings="$(cat "${env_f}")"
+    else
+        conf="$(resolve_config_file "${container}")" || conf=""
+        settings="$(extract_tool_config "${conf}" "${tool}")"
     fi
-    echo "stopped"
+    val="$(awk -F'"' -v k="export ${TOOL_PORT_KEY[${tool}]:-PORT}=" 'index($0, k) == 1 { v = $2 } END { print v }' <<< "${settings}")"
+    val="${val##*:}"
+    if [[ "${val}" =~ ^[0-9]+$ ]]; then echo "${val}"; else echo "${TOOL_PORT[${tool}]:-}"; fi
 }
 
 status_all_containers_tree() {
@@ -298,6 +277,7 @@ status_all_containers_tree() {
         done <<< "${container_list}"
     fi
 
+    hint_legacy_containers
     if [[ ${#containers[@]} -eq 0 ]]; then
         log_info "No containers found."
         return 0
@@ -327,7 +307,7 @@ status_all_containers_tree() {
 
         local installed_tools=()
         for tool in "${tools[@]}"; do
-            if is_tool_installed_in_container "${container}" "${tool}"; then
+            if [[ "$(get_tool_status_in_container "${container}" "${tool}")" != "not installed" ]]; then
                 installed_tools+=("${tool}")
             fi
         done
@@ -338,49 +318,6 @@ status_all_containers_tree() {
             continue
         fi
 
-        local pid_pairs=""
-        declare -A tool_status
-        for tool in "${installed_tools[@]}"; do
-            tool_status["$tool"]="stopped"
-            local pid_f; pid_f="$(pid_file "${container}" "${tool}")"
-            if [[ -f "${pid_f}" ]]; then
-                local pid; pid="$(cat "${pid_f}" 2>/dev/null || true)"
-                if [[ "$pid" =~ ^[0-9]+$ ]]; then
-                    pid_pairs+="${tool}:${pid} "
-                else
-                    rm -f "${pid_f}" 2>/dev/null || true
-                fi
-            fi
-        done
-
-        if [[ -n "${pid_pairs}" ]]; then
-            local db_out; db_out="$(distrobox enter "${container}" -- bash -c "
-                for pair in ${pid_pairs}; do
-                    tool=\${pair%%:*}
-                    pid=\${pair#*:}
-                    if kill -0 \"\$pid\" 2>/dev/null; then
-                        echo \"\$tool:running:\$pid\"
-                    else
-                        echo \"\$tool:dead:\$pid\"
-                    fi
-                done
-            " 2>/dev/null || true)"
-
-            while IFS= read -r line; do
-                [[ -z "$line" ]] && continue
-                local t="${line%%:*}"
-                local rest="${line#*:}"
-                local st="${rest%%:*}"
-                local p="${rest#*:}"
-                if [[ "$st" == "running" ]]; then
-                    tool_status["$t"]="running (PID $p)"
-                elif [[ "$st" == "dead" ]]; then
-                    local pid_f; pid_f="$(pid_file "${container}" "${t}")"
-                    rm -f "${pid_f}" 2>/dev/null || true
-                fi
-            done <<< "$db_out"
-        fi
-
         local t_idx=0
         for tool in "${installed_tools[@]}"; do
             t_idx=$((t_idx + 1))
@@ -389,10 +326,12 @@ status_all_containers_tree() {
                 t_prefix="└── "
             fi
 
-            local st="${tool_status[$tool]}"
+            local st; st="$(get_tool_status_in_container "${container}" "${tool}")"
             local st_color="${DIM}"
             if [[ "${st}" == running* ]]; then
                 st_color="${GREEN}"
+            elif [[ "${st}" == "incomplete" ]]; then
+                st_color="${RED}"
             elif [[ "${st}" == "stopped" ]]; then
                 st_color="${YELLOW}"
             fi
@@ -425,15 +364,11 @@ wait_for_service() {
             return 0
         fi
 
-        # Early crash detection (host PID namespace first; confirm inside container once)
-        if [[ -n "${pid}" ]] && ! kill -0 "${pid}" 2>/dev/null; then
-            if [[ -n "${container}" ]] && distrobox enter "${container}" -- bash -c "kill -0 '${pid}' 2>/dev/null" 2>/dev/null; then
-                pid=""   # PID namespaces are not shared; stop checking from host
-            else
-                (( is_tty )) && printf "\r\033[K"
-                log_to_file "HEALTH_CHECK_DIED" "${name} (PID ${pid}) exited after ${elapsed}s"
-                return 2
-            fi
+        # Early crash detection
+        if [[ -n "${pid}" && -n "${container}" ]] && ! service_pid "${container}" "${name}" >/dev/null; then
+            (( is_tty )) && printf "\r\033[K"
+            log_to_file "HEALTH_CHECK_DIED" "${name} (PID ${pid}) exited after ${elapsed}s"
+            return 2
         fi
 
         if (( elapsed >= timeout )); then

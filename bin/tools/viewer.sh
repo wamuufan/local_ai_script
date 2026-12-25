@@ -5,297 +5,146 @@
 
 set -euo pipefail
 
+TOOL_TITLE[viewer]="Viewer"
+TOOL_DESC[viewer]="Lightweight WebKitGTK app window (~45 MB RAM)"
+TOOL_PATHS[viewer]=".localai/viewer .local/bin/localai-viewer"
+
+# The viewer runs in a small container of its own, started for each window and gone
+# when it closes. Only that container sees the display, sound and clipboard; the AI
+# containers never do.
+readonly VIEWER_IMAGE="localhost/localai-viewer"
+
+# Installs the packages in a temporary container and saves it as an image, the same
+# way tool containers are set up. The output is kept in log/viewer-build.log.
+_build_viewer_image() {
+    local builder="localai-viewer-build" log_f="${LOG_DIR}/viewer-build.log" rc=0
+    podman rm -f -t 1 "${builder}" >/dev/null 2>&1 || true
+    # Chained with && because "set -e" has no effect inside a tested command
+    {
+        podman create --name "${builder}" --network host --security-opt label=disable \
+            "${BASE_IMAGE}" sleep infinity >/dev/null &&
+        podman start "${builder}" >/dev/null &&
+        podman exec --env DEBIAN_FRONTEND=noninteractive "${builder}" bash -c '
+            set -e
+            apt-get update -q
+            if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
+                toolkit="gir1.2-gtk-3.0 gir1.2-webkit2-4.1"
+            else
+                toolkit="gir1.2-gtk-4.0 gir1.2-webkit-6.0"
+            fi
+            apt-get install -y -q --no-install-recommends python3 python3-gi $toolkit \
+                libgl1-mesa-dri libegl1 libgles2 adwaita-icon-theme fonts-dejavu-core ca-certificates \
+                gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-pulseaudio
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*
+        ' &&
+        podman stop -t 1 "${builder}" >/dev/null &&
+        podman commit -q "${builder}" "${VIEWER_IMAGE}" >/dev/null
+    } 2>&1 | tee "${log_f}" || rc=1
+    podman rm -f -t 1 "${builder}" >/dev/null 2>&1 || true
+    if (( rc != 0 )); then log_info "Details: ${log_f}"; fi
+    return "${rc}"
+}
+
 install_viewer() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
-    local bin_dir="${home_dir}/.local/bin"
-    local viewer_bin="${bin_dir}/localai-viewer"
-
     log_header "Installing Native WebKitGTK Viewer → ${container}"
-
-    steps_begin 3
-
-    log_step "Installing WebKitGTK and PyGObject system packages..."
-    distrobox enter "${container}" -- bash -c "
-        set -e
-        export DEBIAN_FRONTEND=noninteractive
-        sudo apt-get update
-        if apt-cache show gir1.2-webkit2-4.1 &>/dev/null; then
-            sudo apt-get install -y python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
-        elif apt-cache show gir1.2-webkit-6.0 &>/dev/null; then
-            sudo apt-get install -y python3 python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0
-        else
-            echo 'ERROR: Neither gir1.2-webkit2-4.1 nor gir1.2-webkit-6.0 found in apt repositories!' >&2
-            exit 1
-        fi
-    "
-
-    log_step "Creating standalone viewer launcher script..."
-    mkdir -p "${bin_dir}"
-
-    cat << 'EOF' > "${viewer_bin}"
-#!/usr/bin/env python3
-"""
-localai-viewer — Ultra-lightweight native WebKitGTK kiosk/app window
-No address bar, no navigation buttons, no Ctrl+S web-save dialog.
-Automatically detects and sets window & taskbar icon from web app favicon.
-"""
-import sys
-import os
-
-url = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8188"
-title = sys.argv[2] if len(sys.argv) > 2 else "LocalAI App"
-app_id = sys.argv[3] if len(sys.argv) > 3 else "localai-viewer"
-initial_icon = sys.argv[4] if len(sys.argv) > 4 else None
-
-import gi
-gi.require_version('GLib', '2.0')
-from gi.repository import GLib
-
-# Set Wayland app_id (must match .desktop filename for KDE/GNOME taskbar icon)
-GLib.set_prgname(app_id)
-GLib.set_application_name(title)
-
-gtk_version = None
-for wk_ver in ['4.1', '4.0']:
-    try:
-        gi.require_version('WebKit2', wk_ver)
-        gi.require_version('Gtk', '3.0')
-        gtk_version = 3
-        break
-    except (ValueError, AttributeError):
-        pass
-
-if not gtk_version:
-    try:
-        gi.require_version('WebKit', '6.0')
-        gi.require_version('Gtk', '4.0')
-        gtk_version = 4
-    except (ValueError, AttributeError):
-        sys.stderr.write("Error: Required WebKitGTK libraries (gir1.2-webkit2-4.1 or gir1.2-webkit-6.0) not found.\n")
-        sys.exit(1)
-
-if gtk_version == 3:
-    from gi.repository import Gtk, Gdk, WebKit2, GLib
-
-    win = Gtk.Window(title=title)
-    win.set_default_size(1440, 920)
-    win.set_position(Gtk.WindowPosition.CENTER)
-    win.set_wmclass(app_id, app_id)
-    win.set_role(app_id)
-
-    # Set initial icon if provided
-    if initial_icon and os.path.isfile(initial_icon):
-        try:
-            win.set_icon_from_file(initial_icon)
-        except Exception:
-            pass
-
-    WebKit2.WebContext.get_default().set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
-    view = WebKit2.WebView()
-    settings = view.get_settings()
-    settings.set_enable_webgl(True)
-    settings.set_enable_smooth_scrolling(True)
-    settings.set_enable_developer_extras(False)
-    settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.ON_DEMAND)
-    settings.set_enable_page_cache(False)
-
-    # Automatically set window & taskbar icon when web app favicon loads
-    def on_favicon_changed(web_view, pspec):
-        try:
-            surface = web_view.get_favicon()
-            if surface:
-                w = surface.get_width()
-                h = surface.get_height()
-                if w > 0 and h > 0:
-                    pixbuf = Gdk.pixbuf_get_from_surface(surface, 0, 0, w, h)
-                    if pixbuf:
-                        win.set_icon(pixbuf)
-        except Exception:
-            pass
-
-    view.connect("notify::favicon", on_favicon_changed)
-
-    # Keyboard shortcuts helper
-    def on_key_press(widget, event):
-        keyval = event.keyval
-        state = event.state
-
-        # F11: Fullscreen toggle
-        if keyval == Gdk.KEY_F11:
-            if getattr(win, 'is_fullscreen', False):
-                win.unfullscreen()
-                win.is_fullscreen = False
-            else:
-                win.fullscreen()
-                win.is_fullscreen = True
-            return True
-
-        # F5 or Ctrl+R: Reload
-        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        if keyval == Gdk.KEY_F5 or (ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R)):
-            view.reload()
-            return True
-
-        # Ctrl + / Ctrl - : Zoom
-        if ctrl and keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
-            view.set_zoom_level(view.get_zoom_level() + 0.1)
-            return True
-        if ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
-            view.set_zoom_level(max(0.2, view.get_zoom_level() - 0.1))
-            return True
-        if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
-            view.set_zoom_level(1.0)
-            return True
-
-        # Pass all other keys (including Ctrl+S) directly to the web view
-        return False
-
-    win.is_fullscreen = False
-    win.connect("key-press-event", on_key_press)
-    win.connect("destroy", Gtk.main_quit)
-
-    win.add(view)
-    view.load_uri(url)
-    win.show_all()
-    Gtk.main()
-
-else:
-    # GTK 4 + WebKit 6.0
-    from gi.repository import Gtk, Gdk, WebKit, GLib
-
-    clean_id = "".join(c if c.isalnum() or c == "-" else "-" for c in app_id).strip("-") or "viewer"
-    app = Gtk.Application(application_id=f"com.localai.{clean_id}")
-
-    def on_activate(application):
-        win = Gtk.ApplicationWindow(application=application, title=title)
-        win.set_default_size(1440, 920)
-        win._is_fullscreen = False
-
-        view = WebKit.WebView()
-        settings = view.get_settings()
-        settings.set_enable_webgl(True)
-        settings.set_enable_smooth_scrolling(True)
-        settings.set_enable_developer_extras(False)
-        settings.set_enable_page_cache(False)
-
-        # Keyboard shortcuts helper
-        key_controller = Gtk.EventControllerKey.new()
-
-        def on_key_pressed(controller, keyval, keycode, state):
-            # F11: Fullscreen toggle
-            if keyval == Gdk.KEY_F11:
-                is_fs = win.is_fullscreen() if callable(getattr(win, "is_fullscreen", None)) else getattr(win, "_is_fullscreen", False)
-                if is_fs:
-                    win.unfullscreen()
-                    win._is_fullscreen = False
-                else:
-                    win.fullscreen()
-                    win._is_fullscreen = True
-                return True
-
-            # F5 or Ctrl+R: Reload
-            ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-            if keyval == Gdk.KEY_F5 or (ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R)):
-                view.reload()
-                return True
-
-            # Ctrl + / Ctrl - : Zoom
-            if ctrl and keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
-                view.set_zoom_level(view.get_zoom_level() + 0.1)
-                return True
-            if ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
-                view.set_zoom_level(max(0.2, view.get_zoom_level() - 0.1))
-                return True
-            if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
-                view.set_zoom_level(1.0)
-                return True
-
-            # Pass all other keys (including Ctrl+S) directly to the web view
-            return False
-
-        key_controller.connect("key-pressed", on_key_pressed)
-        win.add_controller(key_controller)
-
-        view.load_uri(url)
-        win.set_child(view)
-        win.present()
-
-    app.connect("activate", on_activate)
-    app.run(None)
-EOF
-
-    chmod +x "${viewer_bin}"
-
-    log_step "Verifying WebKitGTK installation in '${container}'..."
-    if ! distrobox enter "${container}" -- python3 -c '
-import gi, sys
-for v in ("4.1", "4.0"):
-    try:
-        gi.require_version("WebKit2", v); gi.require_version("Gtk", "3.0"); from gi.repository import Gtk, WebKit2; sys.exit(0)
-    except (ValueError, AttributeError, ImportError):
-        pass
-try:
-    gi.require_version("WebKit", "6.0"); gi.require_version("Gtk", "4.0"); from gi.repository import Gtk, WebKit; sys.exit(0)
-except (ValueError, AttributeError, ImportError):
-    sys.exit(1)
-' &>/dev/null; then
-        die "WebKitGTK verification failed. Installation may be incomplete."
+    if podman image exists "${VIEWER_IMAGE}"; then
+        log_info "The viewer image is already there (shared by all containers)."
+    else
+        _ensure_base_image
+        log_info "Building the viewer image (once, shared by all containers)..."
+        notify_desktop "Setting up the app window (first time only). This takes a few minutes; it opens by itself."
+        _build_viewer_image || die "The viewer image could not be built."
     fi
-    steps_end
-
-    log_success "Native WebKitGTK Viewer installed successfully in '${container}'."
-    log_info    "Launcher   : ~/.local/bin/localai-viewer"
-    log_info    "Open tool  : localai.sh open ${container}:<tool>"
+    mkdir -p "${BASE_DIR}/${container}/.localai"
+    : > "${BASE_DIR}/${container}/.localai/viewer"
+    # Launcher of older versions, which ran inside the tool container
+    remove_inside "${container}" .local/bin/localai-viewer
+    log_success "Viewer is ready in '${container}'. Open a tool with: localai.sh open ${container}:<tool>"
 }
 
 is_installed_viewer() {
-    local home_dir="${BASE_DIR}/$1"
-    [[ -x "${home_dir}/.local/bin/localai-viewer" ]]
+    [[ -f "${BASE_DIR}/$1/.localai/viewer" ]] && podman image exists "${VIEWER_IMAGE}"
 }
 
 update_viewer() {
-    local container="$1"
-    log_header "Updating Viewer → ${container}"
-    install_viewer "${container}"
+    log_header "Updating Viewer → $1"
+    _ensure_base_image
+    _build_viewer_image --no-cache || die "The viewer image could not be rebuilt; the old one is still in use."
+    log_success "Viewer updated."
 }
 
 uninstall_viewer() {
-    local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
-
+    local container="$1" f used=false
     log_header "Uninstalling Viewer ← ${container}"
-    steps_begin 1
-    log_step "Removing Viewer files..."
-    run_with_spinner "Removing viewer files" bash -c "
-        rm -f '${home_dir}/.local/bin/localai-viewer'
-        rm -f '${HOME}/.local/share/applications/localai-${container}-'*.desktop
-        update-desktop-database '${HOME}/.local/share/applications' 2>/dev/null || true
-    "
-    steps_end
+    stop_viewer "${container}"
+    remove_app_files "${container}" viewer
+    rm -f "${HOME}/.local/share/applications/localai-${container}-"*.desktop
+    update-desktop-database "${HOME}/.local/share/applications" 2>/dev/null || true
+    for f in "${BASE_DIR}"/*/.localai/viewer; do [[ -f "${f}" ]] && used=true; done
+    if [[ "${used}" == "false" ]]; then podman rmi "${VIEWER_IMAGE}" >/dev/null 2>&1 || true; fi
     log_success "Viewer uninstalled from '${container}'."
 }
 
-start_viewer() {
-    local container="$1"
-    local target_url="${2:-http://localhost:8188}"
-    local title="${3:-LocalAI App}"
-    local app_id="${4:-localai-viewer}"
-    local icon_path="${5:-}"
-
-    if ! is_installed_viewer "${container}"; then
-        log_info "Viewer not installed in '${container}'. Installing automatically..."
-        install_viewer "${container}"
-    fi
-
-    log_info "Launching WebKitGTK Viewer for '${title}' (${target_url})..."
-    nohup distrobox enter "${container}" -- bash -c 'exec "$HOME/.local/bin/localai-viewer" "$1" "$2" "$3" "$4"' _ "${target_url}" "${title}" "${app_id}" "${icon_path}" >/dev/null 2>&1 &
-}
+start_viewer() { die "Use: localai.sh open $1:<tool>"; }
 
 stop_viewer() {
-    local container="$1"
-    distrobox enter "${container}" -- pkill -f "localai-viewer" 2>/dev/null || true
-    log_success "Viewer closed."
+    local ids; ids="$(podman ps -q --filter "label=localai.viewer=$1" 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    [[ -n "${ids}" ]] && podman stop -t 3 ${ids} >/dev/null
+    return 0
+}
+
+# open_viewer_window <container> <tool> <url> <title> <app_id> <icon>
+open_viewer_window() {
+    local container="$1" tool="$2" url="$3" title="$4" app_id="$5" icon="$6"
+    local home_dir="${BASE_DIR}/${container}" runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" sock
+    local -a args=(
+        --rm
+        --label "localai.viewer=${container}"
+        --userns keep-id --user "$(id -u):$(id -g)"
+        --network host
+        --security-opt label=disable
+        --shm-size 512m --stop-signal SIGKILL
+        # Page settings (local storage) are kept in the container's home, as before
+        --volume "${home_dir}:${home_dir}" --workdir "${home_dir}" --env "HOME=${home_dir}"
+        --volume "${SCRIPT_DIR}/bin/viewer/localai-viewer.py:/usr/local/bin/localai-viewer:ro"
+        --env LANG=C.UTF-8
+        # No desktop bus in here, and WebKit's own sandbox cannot nest in a container
+        --env NO_AT_BRIDGE=1 --env GTK_A11Y=none --env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+    )
+
+    sock="${WAYLAND_DISPLAY:-}"
+    [[ -n "${sock}" && "${sock}" != /* ]] && sock="${runtime}/${sock}"
+    if [[ -n "${sock}" && -S "${sock}" ]]; then
+        args+=(--volume "${sock}:/tmp/localai-wayland" --env WAYLAND_DISPLAY=/tmp/localai-wayland --env GDK_BACKEND=wayland)
+    elif [[ -n "${DISPLAY:-}" ]]; then
+        args+=(--env "DISPLAY=${DISPLAY}" --env GDK_BACKEND=x11)
+        [[ -d /tmp/.X11-unix ]] && args+=(--volume /tmp/.X11-unix:/tmp/.X11-unix:ro)
+        local xauth="${XAUTHORITY:-${HOME}/.Xauthority}"
+        [[ -f "${xauth}" ]] && args+=(--volume "${xauth}:/tmp/localai-xauth:ro" --env XAUTHORITY=/tmp/localai-xauth)
+    else
+        die "No graphical session found. Open the page in a browser instead: ${url}"
+    fi
+    [[ -S "${runtime}/pulse/native" ]] && args+=(--volume "${runtime}/pulse/native:/tmp/localai-pulse" --env PULSE_SERVER=unix:/tmp/localai-pulse)
+    [[ -d /dev/dri ]] && args+=(--device /dev/dri)
+    [[ -d /usr/share/fonts ]] && args+=(--volume /usr/share/fonts:/usr/local/share/fonts:ro)
+    [[ -n "${icon}" && -f "${icon}" ]] && args+=(--volume "${icon}:${icon}:ro")
+
+    ensure_service_log_dir "${container}"
+    local log_f; log_f="$(service_log_file "${container}" "viewer_${tool}")"
+    nohup podman run "${args[@]}" "${VIEWER_IMAGE}" \
+        python3 /usr/local/bin/localai-viewer "${url}" "${title}" "${app_id}" "${icon}" >"${log_f}" 2>&1 </dev/null &
+    local pid=$!
+    sleep 2
+    if ! kill -0 "${pid}" 2>/dev/null && ! wait "${pid}"; then
+        log_error "The window could not be opened. Last log lines:"
+        _show_log_tail "${log_f}" 10
+        return 1
+    fi
+    disown "${pid}" 2>/dev/null || true
+    log_success "Window opened."
 }
 
 ensure_viewer_desktop_entry() {

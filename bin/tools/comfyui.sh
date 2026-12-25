@@ -5,6 +5,25 @@
 
 set -euo pipefail
 
+TOOL_TITLE[comfyui]="ComfyUI"
+TOOL_DESC[comfyui]="Node-based image and video generation"
+TOOL_PORT[comfyui]=8188
+TOOL_PORT_KEY[comfyui]=COMFYUI_PORT
+TOOL_PATHS[comfyui]="comfyui .comfyui.env .comfyui.user.env"
+TOOL_DATA[comfyui]="comfyui/models comfyui/output comfyui/input comfyui/custom_nodes comfyui/user comfyui/extra_model_paths.yaml"
+TOOL_VENV[comfyui]=comfyui/.venv
+TOOL_REPO[comfyui]=comfyui
+TOOL_PACKAGES[comfyui]="python3 python3-venv python3-dev python3-pip git curl ca-certificates zstd lz4 pigz tar gzip unzip xz-utils libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev ffmpeg procps pciutils jq libzstd-dev libtcmalloc-minimal4"
+TOOL_PROC[comfyui]="comfyui/main.py"
+
+tool_revision_comfyui() { git -C "${BASE_DIR}/$1/comfyui" rev-parse HEAD; }
+tool_version_comfyui() {
+    local dir="${BASE_DIR}/$1/comfyui" v
+    v="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' "${dir}/comfyui_version.py" 2>/dev/null || true)"
+    echo "${v:+${v} }($(git -C "${dir}" rev-parse --short=8 HEAD))"
+}
+latest_revision_comfyui() { _github_head comfyanonymous/ComfyUI; }
+
 install_comfyui() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
@@ -36,37 +55,34 @@ install_comfyui() {
     steps_begin 7
 
     log_step "Installing system dependencies..."
-    ensure_base_packages "${container}" \
-        python3 python3-venv python3-dev python3-pip \
-        git curl ca-certificates \
-        zstd lz4 pigz tar gzip unzip xz-utils \
-        libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev \
-        ffmpeg procps pciutils jq libzstd-dev \
-        libtcmalloc-minimal4
+    ensure_base_packages "${container}" ${TOOL_PACKAGES[comfyui]}
 
     log_step "Cloning ComfyUI repository..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
-        if [[ -d '${comfy_dir}' ]]; then
-            if git -C '${comfy_dir}' rev-parse --git-dir &>/dev/null; then
-                echo '     ComfyUI git repository found, pulling latest changes...'
-                git -C '${comfy_dir}' pull --ff-only --progress || git -C '${comfy_dir}' pull --rebase --progress || {
-                    echo 'ERROR: Git update failed. Local changes or merge conflicts exist in ComfyUI directory.' >&2
-                    echo 'Please resolve conflicts manually inside the container using: localai.sh shell ${container}' >&2
-                    exit 1
-                }
-            else
-                echo '     Incomplete or corrupt repository found. Re-cloning ComfyUI...'
-                rm -rf '${comfy_dir}'
-                git clone --progress --depth=1 https://github.com/comfyanonymous/ComfyUI.git '${comfy_dir}'
-            fi
+        # Look at .git itself: a plain folder could sit inside some other repository
+        if [[ -d '${comfy_dir}/.git' ]] && git -C '${comfy_dir}' rev-parse HEAD &>/dev/null; then
+            echo '     ComfyUI git repository found, pulling latest changes...'
+            git -C '${comfy_dir}' pull --ff-only --progress || git -C '${comfy_dir}' pull --rebase --progress || {
+                echo 'ERROR: Git update failed. Local changes or merge conflicts exist in ComfyUI directory.' >&2
+                echo 'Please resolve conflicts manually inside the container using: localai.sh shell ${container}' >&2
+                exit 1
+            }
         else
-            git clone --progress --depth=1 https://github.com/comfyanonymous/ComfyUI.git '${comfy_dir}'
+            # The folder may hold models and outputs kept by an earlier uninstall:
+            # attach a repository to it instead of replacing it.
+            mkdir -p '${comfy_dir}'
+            git -C '${comfy_dir}' init -q
+            git -C '${comfy_dir}' remote add origin https://github.com/comfyanonymous/ComfyUI.git 2>/dev/null || true
+            branch=\$(git ls-remote --symref https://github.com/comfyanonymous/ComfyUI.git HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\).*#\1#p')
+            git -C '${comfy_dir}' remote set-branches origin \"\${branch}\"
+            git -C '${comfy_dir}' fetch --progress --depth=1 origin \"+refs/heads/\${branch}:refs/remotes/origin/\${branch}\"
+            git -C '${comfy_dir}' checkout -q -f -B \"\${branch}\" --track \"origin/\${branch}\"
         fi
     "
 
     log_step "Creating Python virtual environment..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         if [[ ! -d '${comfy_dir}/.venv' ]]; then
             python3 -m venv '${comfy_dir}/.venv'
@@ -77,7 +93,7 @@ install_comfyui() {
     "
 
     log_step "Installing Python dependencies (large download, this may take a while)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -102,7 +118,7 @@ install_comfyui() {
 
     if [[ "${install_manager}" == "true" ]]; then
         log_step "Installing ComfyUI-Manager extension (custom_nodes/ComfyUI-Manager)..."
-        distrobox enter "${container}" -- bash -c "
+        container_exec "${container}" bash -c "
             set -e
             ${CONTAINER_HELPERS}
             export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -150,18 +166,21 @@ export COMFYUI_EXTRA_ARGS="${extra_args}"
 EOF
 
     log_step "Verifying PyTorch installation in ComfyUI environment..."
-    if ! distrobox enter "${container}" -- bash -c "source '${comfy_dir}/.venv/bin/activate' && python3 -c 'import torch; print(\"     PyTorch version:\", torch.__version__, \"| CUDA available:\", torch.cuda.is_available())'"; then
+    if ! container_exec "${container}" bash -c "source '${comfy_dir}/.venv/bin/activate' && python3 -c 'import torch; print(\"     PyTorch version:\", torch.__version__, \"| CUDA available:\", torch.cuda.is_available())'"; then
         die "ComfyUI PyTorch verification failed. Installation may be incomplete."
     fi
     steps_end
 
     log_success "ComfyUI installed successfully in '${container}'."
+    if [[ -n "$(find "${comfy_dir}/custom_nodes" -mindepth 1 -maxdepth 1 -type d ! -name 'ComfyUI-Manager' ! -name '__pycache__' 2>/dev/null)" ]]; then
+        log_warn "Custom nodes are present. If any fail to load, use ComfyUI-Manager's 'Try fix' to reinstall their dependencies."
+    fi
     log_info    "App directory  : ${comfy_dir}"
     log_info    "Models folder  : ${comfy_dir}/models/checkpoints/"
     log_info    "Web UI         : http://localhost:8188  (after start)"
 }
 
-is_installed_comfyui() { local h="${BASE_DIR}/$1"; [[ -d "${h}/comfyui" || -d "${h}/ComfyUI" ]]; }
+is_installed_comfyui() { [[ -f "${BASE_DIR}/$1/comfyui/main.py" && -f "${BASE_DIR}/$1/.comfyui.env" && -d "${BASE_DIR}/$1/comfyui/.venv" ]]; }
 
 update_comfyui() {
     local container="$1"
@@ -169,7 +188,7 @@ update_comfyui() {
     log_header "Updating ComfyUI → ${container}"
     steps_begin 4
     log_step "Pulling latest ComfyUI source (git)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         old=\$(git -C '${comfy_dir}' rev-parse --short HEAD)
         git -C '${comfy_dir}' pull --ff-only --progress
@@ -182,7 +201,7 @@ update_comfyui() {
         fi
     "
     log_step "Updating Python requirements..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -191,7 +210,7 @@ update_comfyui() {
         pip_install_pkg -r '${comfy_dir}/requirements.txt' 'numpy>=1.25.0,<2.5' 'pillow>=10.1.0,<13.0.0'
     "
     log_step "Updating ComfyUI-Manager (if installed)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -220,7 +239,7 @@ start_comfyui() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
     local pid_f; pid_f="$(pid_file "${container}" "comfyui")"
-    local log_f="${LOG_DIR}/${container}/comfyui.log"
+    local log_f; log_f="$(service_log_file "${container}" comfyui)"
 
     local user_env="${home_dir}/.comfyui.user.env"
     local active_conf
@@ -249,7 +268,7 @@ start_comfyui() {
         source '${home_dir}/.comfyui.user.env' 2>/dev/null || true
         source \"\${COMFYUI_VENV}/bin/activate\"
         nohup python3 \"\${COMFYUI_DIR}/main.py\" \
-            --listen \"\${COMFYUI_HOST:-0.0.0.0}\" \
+            --listen \"\${COMFYUI_HOST:-127.0.0.1}\" \
             --port \"\${COMFYUI_PORT:-8188}\" \
             \${COMFYUI_EXTRA_ARGS:-} \
             >> '${log_f}' 2>&1 &
@@ -265,15 +284,8 @@ stop_comfyui() {
 
 uninstall_comfyui() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
 
     log_header "Uninstalling ComfyUI ← ${container}"
-    stop_comfyui "${container}" || true
-
-    steps_begin 1
-    log_step "Removing ComfyUI application directory and virtualenv..."
-    run_with_spinner "Removing ComfyUI files" rm -rf "${home_dir}/comfyui" "${home_dir}/.comfyui.env" "${home_dir}/.comfyui.user.env"
-    steps_end
-
+    run_with_spinner "Removing ComfyUI files" remove_app_files "${container}" comfyui
     log_success "ComfyUI uninstalled from '${container}'."
 }

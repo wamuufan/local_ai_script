@@ -1,6 +1,6 @@
 # localai.sh
 
-> **Local AI Environment Manager** — A modular Bash tool suite for spinning up isolated, modular AI development and runtime environments using [Podman](https://podman.io/) and [Distrobox](https://distrobox.it/).
+> **Local AI Environment Manager** — A modular Bash tool suite for spinning up isolated, modular AI development and runtime environments using [Podman](https://podman.io/).
 
 [![License: BSD 2-Clause](https://img.shields.io/badge/License-BSD%202--Clause-blue.svg)](https://opensource.org/licenses/BSD-2-Clause)
 ![Shell: Bash](https://img.shields.io/badge/Shell-Bash-4EAA25?logo=gnubash&logoColor=white)
@@ -19,11 +19,14 @@
   - [Global Options](#global-options)
   - [doctor](#doctor)
   - [container new](#container-new)
+  - [container migrate](#container-migrate)
   - [container list](#container-list)
   - [container rm](#container-rm)
   - [install](#install)
   - [uninstall](#uninstall)
   - [update](#update)
+  - [list, info, outdated](#list-info-outdated)
+  - [rollback](#rollback)
   - [start](#start)
   - [stop](#stop)
   - [restart](#restart)
@@ -53,7 +56,7 @@
 
 ## Overview
 
-`localai.sh` is a modular Bash environment management tool that lets you create fully isolated AI workspaces on your local machine. Each workspace is a [Distrobox](https://distrobox.it/) container built on **Ubuntu 26.04** with its own home directory, keeping your host system clean and your AI projects reproducible.
+`localai.sh` is a modular Bash environment management tool that lets you create separate AI workspaces on your local machine. Each workspace is a rootless Podman container built on **Ubuntu 26.04** with its own home directory, keeping your host system clean and your AI projects reproducible.
 
 All containers are NVIDIA-passthrough enabled out of the box. Model files, outputs, logs, and virtual environments are stored in a dedicated directory that **survives container deletion**.
 
@@ -62,14 +65,15 @@ All containers are NVIDIA-passthrough enabled out of the box. Model files, outpu
 ## Features
 
 - 🗂️ **Modular architecture** — clean separation of core dispatcher, container managers, and tool modules in `bin/`
-- 🔒 **Isolated home directories** — each container gets its own `~/.local/containers/<name>/`
-- 🔌 **Modular tool system** — add new AI tools by implementing 3 functions
+- 📁 **Separate home directories** — each container gets its own `~/.local/containers/<name>/`
+- ↩️ **Safe updates** — a failed update of a Python based tool is undone automatically; `rollback` returns to the previous version
+- 🔌 **Modular tool system** — add new AI tools by dropping one file into `bin/tools/`
 - 🔁 **Idempotent operations** — safe to re-run install commands multiple times
 - 🚦 **PID-based service control** — start/stop with double-start prevention and graceful shutdown
 - 🎨 **Coloured terminal output** — INFO, SUCCESS, WARN, ERROR levels with TTY detection
 - 🛡️ **Strict error handling** — `set -euo pipefail` throughout
-- 💾 **Persistent data** — container data is **never** deleted by `container rm`
-- 🖥️ **NVIDIA GPU passthrough** — `--nvidia` flag applied at container creation
+- 💾 **Persistent data** — `container rm` and `uninstall` keep models, chats and outputs unless you add `--purge`
+- 🖥️ **NVIDIA GPU access** — through CDI, checked before a container is created
 
 ---
 
@@ -80,7 +84,6 @@ All containers are NVIDIA-passthrough enabled out of the box. Model files, outpu
 | Dependency | Purpose | Install |
 |---|---|---|
 | `podman` | Container runtime | `sudo apt install podman` |
-| `distrobox` | Container management | [distrobox.it](https://distrobox.it/#installation) |
 | `bash` ≥ 4.0 | Script runtime | Pre-installed on most Linux distros |
 | `curl` | Downloading installers | `sudo apt install curl` |
 | `git` | Cloning repositories | `sudo apt install git` |
@@ -90,7 +93,7 @@ All containers are NVIDIA-passthrough enabled out of the box. Model files, outpu
 | Dependency | Purpose |
 |---|---|
 | `nvidia-smi` | GPU passthrough & CUDA detection |
-| `nvidia-ctk` | NVIDIA Container Toolkit (auto-generates rootless CDI specification in `~/.config/cdi/nvidia.yaml`) |
+| `nvidia-ctk` | GPU access (package `nvidia-container-toolkit`); the GPU description in `~/.config/cdi/nvidia.yaml` is refreshed automatically |
 | `nvcc` | CUDA compilation inside containers |
 
 > Run `localai.sh doctor` to automatically check all dependencies.
@@ -179,7 +182,7 @@ localai.sh doctor
 ```
 
 **Checks performed:**
-- `podman`, `distrobox`, `git`, `curl` (required)
+- `podman`, `git`, `curl` (required)
 - `nvidia-smi`, `nvcc` (optional, for GPU workloads)
 - Base directory `~/.local/containers/`
 - Total number of existing containers
@@ -188,42 +191,51 @@ localai.sh doctor
 
 ### `container new`
 
-Creates a new Ubuntu 26.04 Distrobox container with an isolated home directory and NVIDIA passthrough.
+Creates a new Ubuntu 26.04 container with its own home directory and, if there is one, access to the NVIDIA GPU.
 
 ```bash
-localai.sh container new <name>
+localai.sh container new <name> [--cpu-only]
 ```
 
 **What it does:**
-1. Creates `~/.local/containers/<name>/` on the host
-2. Runs `distrobox create --home ~/.local/containers/<name>/ --nvidia`
-3. Bootstraps the container with base packages: `python3`, `git`, `curl`, `build-essential`, etc.
+1. Checks that containers can reach the GPU (skipped with `--cpu-only`)
+2. Creates the container; `~/.local/containers/<name>/` is the only host folder it can see
+3. Installs base packages: `python3`, `git`, `curl`, `build-essential`, etc.
 
-**Example:**
+Podman older than 5.2 only reads GPU descriptions from `/etc/cdi`. If yours does, the command prints the one-time `sudo` line that is needed.
+
+---
+
+### `container migrate`
+
+Converts a container made by an older, Distrobox based version.
+
 ```bash
-localai.sh container new my-ai-lab
+localai.sh container migrate <name> [-y] [--cpu-only]
 ```
+
+Models, chats and Python environments are reused in place; system packages and Ollama are installed again. The old container is renamed to `<name>-distrobox-old` and kept until you delete it with `podman rm <name>-distrobox-old`. If anything fails, it is put back. Packages you had installed by hand with `apt` are listed at the end so you can add them again.
 
 ---
 
 ### `container list`
 
-Lists all Distrobox containers alongside their data-directory status.
+Lists the containers made by `localai.sh`.
 
 ```bash
 localai.sh container list
 ```
 
-**Output columns:** `NAME`, `STATUS`, `DATA DIR` (exists/missing), `IMAGE`
+**Output columns:** `NAME`, `STATUS`, `GPU`, `SIZE`, `DATA DIR`
 
 ---
 
 ### `container rm`
 
-Removes a container via `distrobox rm --force`. **The data directory is never touched.**
+Removes a container. The data directory is kept unless you add `--purge`. Containers that were not created by `localai.sh` are refused.
 
 ```bash
-localai.sh container rm <name>
+localai.sh container rm <name> [-y] [--purge]
 ```
 
 > ⚠️ You will be prompted for confirmation before removal.
@@ -240,12 +252,13 @@ localai.sh container new <name>   # data in ~/.local/containers/<name>/ is reuse
 Installs a supported AI tool inside an existing container. All install functions are **idempotent** — re-running them is safe.
 
 ```bash
-localai.sh install [--no-install-comfyui-manager] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
+localai.sh install [--with-mlx] [--no-install-comfyui-manager] [--ignore-requires-python] <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
 ```
 
 > ℹ️ Note: The `all` target is not supported for `install`. Explicit tool names must be specified.
 
 **Options:**
+- `--with-mlx`: Add Ollama's MLX engine, which runs NVFP4 models (see [Ollama](#ollama)). Also works on an existing Ollama.
 - `--no-install-comfyui-manager` / `--no-manager`: Skip automatic ComfyUI-Manager extension installation when installing ComfyUI.
 - `--ignore-requires-python`: Explicitly instruct `pip` to ignore `Requires-Python` package version constraints. Note that `localai.sh` also includes an **automatic fallback mechanism**: if a standard `pip install` fails due to strict `Requires-Python` upper bounds (such as `<3.13` on Ubuntu 26.04 running Python 3.14+), it automatically retries with `--ignore-requires-python`.
 
@@ -254,6 +267,7 @@ localai.sh install [--no-install-comfyui-manager] [--ignore-requires-python] <co
 **Examples:**
 ```bash
 localai.sh install my-ai-lab:ollama
+localai.sh install --with-mlx my-ai-lab:ollama
 localai.sh install image-gen:comfyui
 localai.sh install image-gen:comfyui --no-install-comfyui-manager
 localai.sh install speech:whisper --ignore-requires-python
@@ -263,18 +277,22 @@ localai.sh install speech:whisper --ignore-requires-python
 
 ### `uninstall`
 
-Uninstalls installed tool(s) and their virtual environments from a container while keeping persistent models. Supports the `<container>:all` shortcut to uninstall all installed tools (including `viewer`).
+Removes tool(s) but keeps everything you made or downloaded: models, chats, workflows, generated files. Reinstalling picks the data up again.
 
 ```bash
 localai.sh uninstall <container>:<tool1,tool2,...|all> [<container2>:<tool3,...>]
+localai.sh uninstall --purge [-y] <container>:<tool>   # delete the data too
 ```
 
-**Examples:**
-```bash
-localai.sh uninstall my-ai-lab:openwebui
-localai.sh uninstall speech:whisper
-localai.sh uninstall my-ai-lab:all          # Uninstalls all tools installed in the container
-```
+`--purge` lists every folder with its size and asks before deleting; `-y` skips the question.
+
+| Tool | Kept without `--purge` |
+|---|---|
+| `ollama` | `.ollama/models`, key pair |
+| `comfyui` | `models`, `output`, `input`, `custom_nodes`, `user`, `extra_model_paths.yaml` |
+| `openwebui` | `.openwebui/data` (chat database), secret key |
+| `iopaint` | `iopaint/models` |
+| `whisper` | `whisper/models`, selected model |
 
 ---
 
@@ -283,16 +301,16 @@ localai.sh uninstall my-ai-lab:all          # Uninstalls all tools installed in 
 Updates installed tool(s) to their latest release or commit inside the container. Supports the `<container>:all` shortcut to update all installed services.
 
 ```bash
-localai.sh update [--ignore-requires-python] <container>:<tool1,tool2,...|all> [<container2>:<tool3,...>]
+localai.sh update [--force] [--ignore-requires-python] <container>:<tool1,tool2,...|all> [<container2>:<tool3,...>]
 ```
 
 **Options:**
 - `--ignore-requires-python`: Explicitly instruct `pip` to ignore `Requires-Python` version constraints during tool upgrades. (Automatic fallback to `--ignore-requires-python` is also triggered if a standard pip update fails due to Python version limits).
 
 **What it does per tool:**
-- **Ollama**: Re-executes the official installer to update the binary.
+- **Ollama**: Runs the official installer, only if a newer version exists (`--force` runs it anyway). The NVFP4 engine is updated with it if you installed it.
 - **ComfyUI**: Performs `git pull --ff-only` for ComfyUI (and ComfyUI-Manager if installed) and syncs requirements via `pip install -r requirements.txt`.
-- **Open WebUI**: Runs `pip install --upgrade open-webui` inside its virtual environment.
+- **Open WebUI**: Upgrades the package and its dependencies, then checks that none is missing.
 - **IOPaint**: Runs `pip install --upgrade iopaint` inside its virtual environment.
 - **Whisper**: Upgrades pip tooling, dependencies, and `speaches`.
 
@@ -304,6 +322,32 @@ localai.sh update my-ai-lab:ollama,openwebui
 localai.sh update my-ai-lab:all
 localai.sh update --ignore-requires-python speech:whisper
 ```
+
+---
+
+### `list`, `info`, `outdated`
+
+```bash
+localai.sh list                        # installed tools: version, state, last update
+localai.sh info comfyui                # port, data folders
+localai.sh info image-gen:comfyui      # plus state, version, previous version, data size
+localai.sh outdated                    # tools with a newer upstream version
+```
+
+A tool whose installation did not finish is shown as `incomplete`; running `install` again repairs it.
+
+---
+
+### `rollback`
+
+Returns a Python based tool (`comfyui`, `openwebui`, `iopaint`, `whisper`) to the version before its last update. Running it again undoes the rollback.
+
+```bash
+localai.sh stop my-ai-lab:openwebui
+localai.sh rollback my-ai-lab:openwebui
+```
+
+The chat database of Open WebUI is not rolled back, so an older version may refuse to start if a newer one has already upgraded it. Ollama has no rollback.
 
 ---
 
@@ -323,7 +367,7 @@ localai.sh start speech:whisper      # STT server available at http://localhost:
 localai.sh start my-ai-lab:all       # Starts all installed tools in container
 ```
 
-Logs are written to `log/<container>/<tool>.log`.
+Logs are at `log/<container>/<tool>.log` (a link to `~/.local/containers/<container>/.logs/`).
 
 ---
 
@@ -412,7 +456,7 @@ localai.sh logs my-ai-lab:all
 
 ### `open`
 
-Opens a tool's user interface inside an **ultra-lightweight native WebKitGTK window** (~45 MB RAM) directly from the container.
+Opens a tool's user interface inside an **ultra-lightweight native WebKitGTK window** (~45 MB RAM) from a small container of its own.
 
 - **No address bar**, navigation buttons, or browser bloat.
 - **No shortcut hijacking**: `Ctrl+S` passes directly to the web app (e.g. saving ComfyUI workflows without triggering browser "Save Page As" dialogs).
@@ -437,7 +481,7 @@ localai.sh open image-gen 8188       # Opens custom port on localhost
 
 ### `shell`
 
-Opens an interactive shell inside the specified container via `distrobox enter`.
+Opens an interactive shell inside the specified container.
 
 ```bash
 localai.sh shell <container>
@@ -531,7 +575,7 @@ localai.sh memory clean [<container>] [--all|--vram|--ram|--cache]
 
 **Actions performed by `memory clean`:**
 - **VRAM Eviction**: Dispatches API eviction calls (`keep_alive: 0`) to running Ollama instances and triggers model unload in ComfyUI.
-- **Shared Memory Cleanup**: Removes stale `/dev/shm` IPC handles (`torch_*`, `cuda_*`, `sem.*`).
+- **Shared Memory Cleanup**: Removes PyTorch segments (`/dev/shm/torch_*`) whose process no longer exists.
 - **Filesystem & Page Cache Sync**: Executes system `sync` and flushes cache if permitted.
 
 ---
@@ -594,7 +638,7 @@ localai.sh memory clean [<container>] [--all|--vram|--ram|--cache]
 
 ## Data Persistence
 
-> **Your data is safe.** `localai.sh container rm` only runs `distrobox rm` — it never touches `~/.local/containers/<name>/` unless the `-p` / `--purge` flag is provided.
+> **Your data is safe.** `localai.sh container rm` never touches `~/.local/containers/<name>/` unless the `-p` / `--purge` flag is provided.
 
 This means:
 - Downloaded AI models survive container deletion
@@ -625,6 +669,18 @@ ollama pull mistral
 ollama run llama3.2
 ollama list
 ```
+
+**NVFP4 models** need Ollama's MLX engine, which the official installer leaves out on Linux (1.1 GB download, 1.9 GB on disk, x86-64 and NVIDIA only):
+```bash
+localai.sh install --with-mlx llm:ollama
+localai.sh restart llm:ollama
+localai.sh model pull llm:ollama qwen3.5:4b-nvfp4
+```
+
+- Pick a model that fits into GPU memory with 1-2 GB to spare. Ordinary (GGUF) models can be split between GPU and RAM; these should not be expected to.
+- Models you already have keep using the normal engine.
+- RTX 30 and 40 GPUs have no FP4 hardware: the format works there, but is not faster because of it. That needs an RTX 50.
+- `localai.sh` reinstalls the engine after every Ollama update, because Ollama's installer deletes it. To remove it, uninstall and reinstall Ollama without `--with-mlx`; your models are kept.
 
 ---
 
@@ -734,7 +790,7 @@ An ultra-lightweight, dedicated native app window engine based on Linux's offici
 | Memory (RAM) | **~45 - 65 MB** |
 | Address bar / Toolbars | **None** (Clean, distraction-free app window) |
 | Shortcuts | `Ctrl+S` preserved for AI app workflows; `F5`/`Ctrl+R` for reload; `F11` for fullscreen |
-| Launcher path | `~/.local/containers/<name>/.local/bin/localai-viewer` |
+| Runs in | Its own container (image `localai-viewer`, built once), started per window. Only it can reach your display, sound and clipboard |
 
 **To install and run:**
 ```bash
@@ -753,7 +809,7 @@ localai.sh open my-ai-lab:openwebui
 `localai.sh` uses a single unified `localai.conf` configuration file out of the box, pre-tuned especially for tight VRAM budgets like **RTX 4060 Mobile (8 GB VRAM)**:
 
 1. **Quick Profile Mode**: Set `MEMORY_STRATEGY` under `[memory]` (or run `localai.sh config profile <aggressive|balanced|performance>`) to apply baseline VRAM/RAM optimizations (`aggressive_release`, `balanced_caching`, or `high_performance_pinned`).
-2. **Fine-Tuning Mode**: Any explicit `KEY=VALUE` parameter defined under a tool section (`[ollama]`, `[comfyui]`, `[openwebui]`, `[iopaint]`, `[whisper]`) overrides the baseline strategy defaults.
+2. **Fine-Tuning Mode**: The per-tool values in `localai.conf` are commented out so the strategy can set them. Any explicit `KEY=VALUE` parameter defined under a tool section (`[ollama]`, `[comfyui]`, `[openwebui]`, `[iopaint]`, `[whisper]`) overrides the baseline strategy defaults.
 
 **Configuration Resolution Priority:**
 1. `LOCALAI_CONFIG` environment variable (or `-c` / `--config <file>`)
@@ -805,11 +861,18 @@ The tool system is completely modular and self-discovering. To add a new tool:
 
 Simply create a new script file in `bin/tools/<mytool>.sh`. All `.sh` files placed in `bin/tools/` are sourced automatically by `localai.sh`, and tool names are dynamically discovered by `get_supported_tools()`. **There is no need to manually edit or maintain a `readonly SUPPORTED_TOOLS=(...)` array.**
 
-Inside `bin/tools/<mytool>.sh`, implement the following standard functions:
+Inside `bin/tools/<mytool>.sh`, describe the tool and implement the following standard functions. `TOOL_DATA` decides what `uninstall` keeps, `TOOL_VENV` enables rollback; the full list of fields is in `bin/common.sh`. Optional hooks: `tool_version_mytool` and `latest_revision_mytool` (used by `list` and `outdated`).
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
+
+TOOL_TITLE[mytool]="My Tool"
+TOOL_DESC[mytool]="What it does"
+TOOL_PORT[mytool]=8085
+TOOL_PORT_KEY[mytool]=MYTOOL_PORT
+TOOL_PATHS[mytool]="mytool .mytool.user.env"
+TOOL_DATA[mytool]="mytool/models"
 
 # 1. Check if tool is installed
 is_installed_mytool() {
@@ -864,23 +927,22 @@ update_mytool() {
 # 6. Uninstall tool
 uninstall_mytool() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
 
     log_header "Uninstalling mytool ← ${container}"
-    stop_mytool "${container}" || true
-    rm -rf "${home_dir}/mytool"
+    remove_app_files "${container}" mytool   # keeps TOOL_DATA; the service is already stopped
     log_success "mytool uninstalled from '${container}'."
 }
 ```
 
-Argument routing, CLI validation, locking, and help integration work out of the box once the file is placed in `bin/tools/`.
+Argument routing, validation, locking, install records, `open`, `--purge` and help work out of the box once the file is placed in `bin/tools/`. Run `make test` afterwards.
 
 ---
 
 ## Security Notes
 
 - **Secrets and Authentication Tokens**: Sensitive secrets (such as `.webui_secret_key` or API keys) should never be stored in the root git repository. Open WebUI creates and manages its authentication secret keys directly inside each container's home directory (`~/.local/containers/<name>/.openwebui/`).
-- **Network Isolation**: By default, services listen on `0.0.0.0` or `127.0.0.1` as configured in `localai.conf`. If deploying on untrusted or shared local networks, ensure firewalls are configured or set host bindings to `127.0.0.1`.
+- **Network**: Services listen on `127.0.0.1` (this computer only). Most have no password, so set a host to `0.0.0.0` in `localai.conf` only if other devices on your network need access.
+- **What containers can reach**: Tool containers are rootless and unprivileged. They see their own `~/.local/containers/<name>/` and the NVIDIA GPU, not the rest of your files or your desktop. They do share the host network, so a malicious ComfyUI custom node could still reach services on your computer and local network.
 - **Locking & Concurrency**: Directory-based atomic locks prevent simultaneous overlapping install/update tasks across the same container instance.
 
 ---

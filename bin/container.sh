@@ -1,95 +1,246 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  bin/container.sh — Distrobox Container Management Commands
+#  bin/container.sh — Podman Container Management Commands
 # ==============================================================================
 
 set -euo pipefail
 
-# ------------------------------------------------------------------------------
-# COMMAND: container new
-# ------------------------------------------------------------------------------
-cmd_container_new() {
-    local name="" cpu_only=false
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --cpu-only|--no-nvidia) cpu_only=true; shift ;;
-            -*) die "Unknown option '$1' for container new" ;;
-            *)
-                if [[ -z "$name" ]]; then
-                    name="$1"
-                else
-                    die "Unexpected argument '$1'"
-                fi
-                shift
-                ;;
-        esac
-    done
-    [[ -z "${name}" ]] && die "Usage: localai.sh container new <name> [--cpu-only|--no-nvidia]"
+# Creates (does not start) a container. Only its own home directory is shared with
+# the host; the network is shared so services stay reachable on localhost.
+_podman_create() {
+    local name="$1" gpu="$2" home_dir="${BASE_DIR}/$1" tz=""
+    local -a args=(
+        --name "${name}"
+        --label localai.managed=true
+        --label "localai.gpu=${gpu}"
+        --userns keep-id
+        --user root
+        --network host
+        --shm-size 2g
+        --pids-limit -1
+        --cap-add AUDIT_WRITE
+        --security-opt label=disable
+        --volume "${home_dir}:${home_dir}"
+        --workdir "${home_dir}"
+        --env "HOME=${home_dir}"
+        --env "USER=$(id -un)"
+        --env LANG=C.UTF-8
+        --env "PATH=${home_dir}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    )
+    tz="$(readlink -f /etc/localtime 2>/dev/null || true)"
+    [[ "${tz}" == */zoneinfo/* ]] && args+=(--env "TZ=${tz##*/zoneinfo/}")
+    [[ "${gpu}" == "true" ]] && args+=(--device nvidia.com/gpu=all)
 
-    local home_dir="${BASE_DIR}/${name}"
+    # PID 1 only keeps the container alive and reaps finished background processes
+    podman create "${args[@]}" "${BASE_IMAGE}" \
+        bash -c 'trap "exit 0" TERM INT; while :; do sleep 86400 & wait $!; done' >/dev/null
+}
 
-    log_header "Creating container: ${name}"
-
-    if check_container_exists "${name}"; then
-        log_warn "Container '${name}' already exists. Skipping creation."
-        return 0
-    fi
-
-    steps_begin 4
-
-    log_step "Creating isolated home directory: ${home_dir}"
-    mkdir -p "${home_dir}"
-
-    log_step "Checking base container image (${BASE_IMAGE})..."
-    if require_cmd podman; then
-        if ! podman image exists "${BASE_IMAGE}" 2>/dev/null; then
-            log_info "Pulling container image ${BASE_IMAGE}..."
-            if ! podman pull "${BASE_IMAGE}"; then
-                die "Failed to pull base image '${BASE_IMAGE}'. Please check your internet connection or registry availability."
-            fi
-        fi
-    fi
-
-    log_step "Creating Distrobox container (Ubuntu 26.04)..."
-    local -a nvidia_args=()
-    if [[ "${cpu_only}" == "false" ]] && require_cmd nvidia-smi; then
-        ensure_nvidia_host_ready
-        nvidia_args=("--nvidia")
-    fi
-
-    run_with_spinner "Creating container" distrobox create \
-        --name      "${name}" \
-        --image     "${BASE_IMAGE}" \
-        --home      "${home_dir}" \
-        ${nvidia_args[@]+"${nvidia_args[@]}"} \
-        --pre-init-hooks "mkdir -p /etc/apt/apt.conf.d 2>/dev/null || true; printf 'Dir::Etc::sourcelist \"/etc/apt/sources.list.d/ubuntu.sources\";\nDir::Etc::sourceparts \"/dev/null\";\n' > /etc/apt/apt.conf.d/99-isolate-ubuntu.conf 2>/dev/null || true" \
-        --yes
-
-    log_step "Initialising container and installing base packages..."
-    distrobox enter "${name}" -- bash -c "
+# Gives the host user a matching account with passwordless sudo inside the
+# container (container root is an unprivileged user on the host), then installs
+# the base packages.
+_container_bootstrap() {
+    local name="$1"
+    container_exec --root "${name}" bash -c '
         set -e
+        name="$1" uid="$2" gid="$3" home="$4"
         export DEBIAN_FRONTEND=noninteractive
-        export TZ=Etc/UTC
-        export HTTP_PROXY=\"\${HTTP_PROXY:-}\"
-        export HTTPS_PROXY=\"\${HTTPS_PROXY:-}\"
-        sudo apt-get update -o Acquire::Languages=none
-        sudo apt-get upgrade -y
-        sudo apt-get install -y \
+        if old="$(getent group "$gid" | cut -d: -f1)" && [[ -n "$old" ]]; then
+            [[ "$old" == "$name" ]] || groupmod -n "$name" "$old"
+        else
+            groupadd -g "$gid" "$name"
+        fi
+        if old="$(getent passwd "$uid" | cut -d: -f1)" && [[ -n "$old" ]]; then
+            [[ "$old" == "$name" ]] || usermod -l "$name" "$old"
+            usermod -d "$home" -g "$gid" -s /bin/bash "$name"
+        else
+            useradd -M -u "$uid" -g "$gid" -d "$home" -s /bin/bash "$name"
+        fi
+        apt-get update -q -o Acquire::Languages=none
+        apt-get upgrade -y -q
+        apt-get install -y -q sudo tzdata \
             python3 python3-pip python3-venv python3-dev \
             git curl wget ca-certificates \
             zstd lz4 pigz tar gzip unzip xz-utils \
             libgl1 libglib2.0-0 ffmpeg \
             procps pciutils jq libzstd-dev \
-            build-essential software-properties-common \
+            build-essential \
             libtcmalloc-minimal4
-    "
+        echo "#$uid ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/localai
+        chmod 440 /etc/sudoers.d/localai
+    ' _ "$(id -un)" "$(id -u)" "$(id -g)" "${BASE_DIR}/${name}"
+}
 
+_ensure_base_image() {
+    podman image exists "${BASE_IMAGE}" 2>/dev/null && return 0
+    log_info "Pulling container image ${BASE_IMAGE}..."
+    podman pull "${BASE_IMAGE}" \
+        || die "Failed to pull base image '${BASE_IMAGE}'. Please check your internet connection or registry availability."
+}
+
+# Fails with instructions before anything is created if the GPU cannot be passed in
+_check_gpu_passthrough() {
+    require_cmd nvidia-ctk \
+        || die "nvidia-ctk not found. Install the 'nvidia-container-toolkit' package, or use --cpu-only."
+    ensure_nvidia_host_ready
+    local out
+    if out="$(podman run --rm --network none --security-opt label=disable --device nvidia.com/gpu=all "${BASE_IMAGE}" nvidia-smi -L 2>&1)"; then
+        log_info "GPU reachable from containers: ${out%%$'\n'*}"
+        return 0
+    fi
+    log_error "The GPU could not be passed to a test container:"
+    printf '%s\n' "${out}" | tail -n 5 | sed 's/^/    /' >&2
+    log_info "Podman older than 5.2 only reads the system-wide GPU description. Create it with:"
+    log_info "  sudo mkdir -p /etc/cdi && sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+    die "Fix this and retry, or use --cpu-only."
+}
+
+# ------------------------------------------------------------------------------
+# COMMAND: container new
+# ------------------------------------------------------------------------------
+cmd_container_new() {
+    local usage="Usage: localai.sh container new <name> [--cpu-only|--no-nvidia]"
+    local name="" gpu=true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cpu-only|--no-nvidia) gpu=false ;;
+            -*) die "Unknown option '$1' for container new" ;;
+            *)  [[ -z "${name}" ]] || die "Unexpected argument '$1'"; name="$1" ;;
+        esac
+        shift
+    done
+    [[ -z "${name}" ]] && die "${usage}"
+    [[ "${name}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Invalid container name: '${name}' (use letters, digits, '_', '.', '-')"
+    require_cmd podman || die "podman not found. Run: localai.sh doctor"
+    require_cmd nvidia-smi || gpu=false
+
+    log_header "Creating container: ${name}"
+
+    if check_container_exists "${name}"; then
+        if is_legacy_container "${name}"; then
+            die "'${name}' is an older Distrobox container. Convert it with: localai.sh container migrate ${name}"
+        fi
+        is_managed_container "${name}" || die "A container named '${name}' already exists but was not created by localai.sh. Pick another name."
+        log_warn "Container '${name}' already exists. Skipping creation."
+        return 0
+    fi
+
+    steps_begin 3
+    log_step "Checking base image and GPU access..."
+    _ensure_base_image
+    [[ "${gpu}" == "true" ]] && _check_gpu_passthrough
+
+    log_step "Creating container..."
+    mkdir -p "${BASE_DIR}/${name}"
+    _pending_begin create "${name}" ""
+    _podman_create "${name}" "${gpu}"
+
+    log_step "Installing base packages..."
+    _container_bootstrap "${name}"
+    _PENDING_OP=""
     steps_end
 
     log_success "Container '${name}' is ready."
-    log_info    "Home directory : ${home_dir}"
+    log_info    "Home directory : ${BASE_DIR}/${name}"
     log_info    "Enter shell    : localai.sh shell ${name}"
     log_info    "Install a tool : localai.sh install ${name}:<tool>"
+}
+
+# ------------------------------------------------------------------------------
+# COMMAND: container migrate (Distrobox → Podman)
+# ------------------------------------------------------------------------------
+# The home directory (models, chats, virtual environments) is reused as it is.
+# Only what lives outside it is installed again. The old container is renamed and
+# kept until the user removes it; any failure puts it back.
+cmd_container_migrate() {
+    local name="" gpu=true yes=0 tool p
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cpu-only|--no-nvidia) gpu=false ;;
+            -y|--yes) yes=1 ;;
+            -*) die "Unknown option '$1' for container migrate" ;;
+            *)  [[ -z "${name}" ]] || die "Unexpected argument '$1'"; name="$1" ;;
+        esac
+        shift
+    done
+    [[ -z "${name}" ]] && die "Usage: localai.sh container migrate <name> [-y] [--cpu-only]"
+    check_container_exists "${name}" || die "Container '${name}' not found."
+    if is_managed_container "${name}"; then
+        log_success "'${name}' already uses Podman directly. Nothing to do."
+        return 0
+    fi
+    is_legacy_container "${name}" || die "Container '${name}' was not created by localai.sh, so it will not be touched."
+    local old="${name}-distrobox-old"
+    check_container_exists "${old}" && die "'${old}' already exists. Remove it first: podman rm -f ${old}"
+    require_cmd nvidia-smi || gpu=false
+
+    log_header "Migrating '${name}' from Distrobox to Podman"
+    local -a tools=()
+    for tool in $(get_supported_tools); do
+        [[ "$(tool_install_state "${name}" "${tool}")" == "installed" ]] && tools+=("${tool}")
+    done
+    log_info "Installed tools : ${tools[*]:-none}"
+    log_info "Your data in ${BASE_DIR}/${name} stays where it is."
+    log_info "The old container is kept as '${old}' until you delete it."
+    if (( yes == 0 )); then
+        confirm "Stop its services and migrate?" || { log_info "Aborted."; return 0; }
+    fi
+
+    _acquire_container_lock "${name}"
+    steps_begin 5
+    log_step "Checking base image and GPU access (nothing is changed yet)..."
+    _ensure_base_image
+    [[ "${gpu}" == "true" ]] && _check_gpu_passthrough
+
+    log_step "Stopping the old container..."
+    mkdir -p "${BASE_DIR}/${name}/.localai"
+    local pkg_list="${BASE_DIR}/${name}/.localai/distrobox-packages.txt"
+    if container_running "${name}"; then
+        for p in "${BASE_DIR}/${name}/.run"/*.pid; do
+            [[ -f "${p}" ]] || continue
+            stop_service_in_container "${name}" "$(basename "${p}" .pid)" 15 \
+                || die "A service could not be stopped, so nothing was migrated."
+        done
+        podman exec "${name}" apt-mark showmanual > "${pkg_list}" 2>/dev/null || rm -f "${pkg_list}"
+        podman stop -t 10 "${name}" >/dev/null
+    fi
+
+    log_step "Creating the new container..."
+    _pending_begin migrate "${name}" "${old}"
+    podman rename "${name}" "${old}"
+    _podman_create "${name}" "${gpu}"
+
+    log_step "Installing base packages..."
+    _container_bootstrap "${name}"
+
+    log_step "Restoring installed tools..."
+    for tool in ${tools[@]+"${tools[@]}"}; do
+        log_info "${tool}..."
+        if [[ -n "${TOOL_SYSTEM[${tool}]:-}" || "${tool}" == "viewer" ]]; then
+            LOCALAI_REPAIR=1 "install_${tool}" "${name}"
+        else
+            # shellcheck disable=SC2086
+            ensure_base_packages "${name}" ${TOOL_PACKAGES[${tool}]:-}
+            if [[ -n "${TOOL_VENV[${tool}]:-}" ]] \
+                && ! container_exec "${name}" "${BASE_DIR}/${name}/${TOOL_VENV[${tool}]}/bin/python" -m pip --version >/dev/null; then
+                log_warn "${tool}: its Python environment does not work in the new container. Repair it with: localai.sh install ${name}:${tool}"
+                state_set "${name}" "${tool}" "status=failed"
+                continue
+            fi
+        fi
+        _state_mark_installed "${name}" "${tool}"
+    done
+    steps_end
+    _PENDING_OP=""
+    _release_container_lock "${name}"
+
+    if [[ -s "${pkg_list}" ]]; then
+        local missing
+        missing="$(container_exec "${name}" apt-mark showmanual | sort | comm -13 - <(sort "${pkg_list}") | tr '\n' ' ')" || missing=""
+        [[ -n "${missing}" ]] && log_info "Packages that were only in the old container (most came with Distrobox): ${missing}"
+    fi
+    log_success "'${name}' now runs on Podman alone."
+    log_info "Try your tools first. Then free the disk space of the old container: podman rm ${old}"
 }
 
 # ------------------------------------------------------------------------------
@@ -97,135 +248,77 @@ cmd_container_new() {
 # ------------------------------------------------------------------------------
 cmd_container_list() {
     log_header "LocalAI Containers"
+    require_cmd podman || die "podman not found. Run: localai.sh doctor"
 
-    if ! require_cmd distrobox; then
-        die "distrobox not found. Run: localai.sh doctor"
-    fi
-
-    local raw
-    raw="$(distrobox list --no-color 2>/dev/null | awk -F'|' 'NR>1 {
-        gsub(/^[ \t]+|[ \t]+$/, "", $2)
-        gsub(/^[ \t]+|[ \t]+$/, "", $3)
-        gsub(/^[ \t]+|[ \t]+$/, "", $4)
-        if ($2 ~ /^[a-zA-Z0-9_.-]+$/ && $2 != "NAME") print $2 "|" $3 "|" $4
-    }')" || true
-
-    if [[ -z "$raw" ]]; then
+    local containers legacy
+    containers="$(get_all_containers)"
+    legacy="$(get_legacy_containers)"
+    if [[ -z "${containers}${legacy}" ]]; then
         log_info "No containers found."
         return 0
     fi
 
-    local term_cols
-    term_cols="$(tput cols 2>/dev/null || echo 100)"
-    local name_width=24
-    if (( term_cols >= 120 )); then
-        name_width=30
-    elif (( term_cols < 85 )); then
-        name_width=18
-    fi
-
-    printf "${BOLD}%-${name_width}s %-12s %-10s %-10s %-s${RESET}\n" "NAME" "STATUS" "DATA DIR" "SIZE" "IMAGE"
-    printf "${DIM}%s${RESET}\n" "─────────────────────────────────────────────────────────────────────────────────────────"
-
-    local has_timeout=false
-    require_cmd timeout && has_timeout=true
-
-    local data_dir data_label data_size status_color
-    while IFS='|' read -r name status image; do
-        [[ -z "$name" ]] && continue
-
-        data_dir="${BASE_DIR}/${name}"
-        data_label="✗ missing"
-        data_size="—"
-        if [[ -d "$data_dir" ]]; then
-            data_label="✓ exists"
-            if [[ "${has_timeout}" == "true" ]]; then
-                data_size="$(timeout 2 du -sh --max-depth=0 "$data_dir" 2>/dev/null | awk '{print $1}')" || data_size="unknown"
-            else
-                data_size="skipped"
-            fi
-        fi
-
-        status_color="${GREEN}"
-        [[ "$status" != Up* ]] && status_color="${DIM}"
-
-        printf "${status_color}%-${name_width}s${RESET} %-12s %-10s %-10s %-s\n" \
-            "$name" "$status" "$data_label" "$data_size" "$image"
-    done <<< "$raw"
-
-    printf "\n${DIM}Tip: data dirs are never deleted by 'container rm'${RESET}\n\n"
+    printf "${BOLD}%-24s %-12s %-6s %-10s %-s${RESET}\n" "NAME" "STATUS" "GPU" "SIZE" "DATA DIR"
+    local name status gpu size color
+    for name in ${containers} ${legacy}; do
+        status="$(podman inspect -f '{{.State.Status}}' "${name}" 2>/dev/null || echo unknown)"
+        gpu="$(podman inspect -f '{{index .Config.Labels "localai.gpu"}}' "${name}" 2>/dev/null || true)"
+        size="$(timeout 5 du -sh "${BASE_DIR}/${name}" 2>/dev/null | awk '{print $1}')" || size="?"
+        color="${DIM}"; [[ "${status}" == "running" ]] && color="${GREEN}"
+        [[ "${gpu}" == "true" ]] && gpu=yes || gpu=no
+        if is_legacy_container "${name}"; then status="distrobox"; gpu="-"; color="${YELLOW}"; fi
+        printf "${color}%-24s${RESET} %-12s %-6s %-10s %-s\n" "${name}" "${status}" "${gpu}" "${size:-?}" "${BASE_DIR}/${name}"
+    done
+    printf "\n${DIM}Tip: data dirs are kept by 'container rm' unless you add --purge${RESET}\n"
+    hint_legacy_containers
 }
 
 # ------------------------------------------------------------------------------
 # COMMAND: container rm
 # ------------------------------------------------------------------------------
 cmd_container_rm() {
-    local name=""
-    local force_yes=0
-    local purge_data=0
-
+    local name="" force_yes=0 purge_data=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -y|--yes) force_yes=1; shift ;;
-            -p|--purge) purge_data=1; shift ;;
-            *)
-                if [[ -z "$name" ]]; then
-                    name="$1"
-                else
-                    log_error "Unexpected argument: '$1'"
-                    exit 1
-                fi
-                shift
-                ;;
+            -y|--yes) force_yes=1 ;;
+            -p|--purge) purge_data=1 ;;
+            -*) die "Unknown option '$1' for container rm" ;;
+            *)  [[ -z "${name}" ]] || die "Unexpected argument: '$1'"; name="$1" ;;
         esac
+        shift
     done
-
-    if [[ -z "$name" ]]; then
-        die "Usage: localai.sh container rm <name> [-y|--yes] [-p|--purge]"
-    fi
+    [[ -z "${name}" ]] && die "Usage: localai.sh container rm <name> [-y|--yes] [-p|--purge]"
 
     local home_dir="${BASE_DIR}/${name}"
-
     log_header "Removing container: ${name}"
-    assert_container_exists "${name}"
-    _acquire_container_lock "${name}"
+    is_legacy_container "${name}" || assert_container_exists "${name}"
 
-    if [[ "${purge_data}" -eq 1 ]]; then
+    if (( purge_data == 1 )); then
         log_warn "WARNING: --purge flag specified! This will PERMANENTLY DELETE:"
-        log_warn "  ${home_dir}"
     else
         log_warn "This will REMOVE the container but KEEP all data in:"
-        log_warn "  ${home_dir}"
+    fi
+    log_warn "  ${home_dir}"
+    if (( force_yes == 0 )); then
+        confirm "Proceed?" || { log_info "Aborted."; return 0; }
     fi
 
-    if [[ "${force_yes}" -ne 1 ]]; then
-        printf "${YELLOW}Proceed? [y/N]: ${RESET}"
-        read -r answer
-        [[ "${answer,,}" =~ ^y ]] || { log_info "Aborted."; return 0; }
-    fi
-
-    steps_begin 3
-    log_step "Stopping any running services in '${name}'..."
-    local run_dir="${BASE_DIR}/${name}/.run"
-    if [[ -d "${run_dir}" ]]; then
-        for pid_f in "${run_dir}"/*.pid; do
+    _acquire_container_lock "${name}"
+    if container_running "${name}"; then
+        local pid_f
+        for pid_f in "${home_dir}/.run"/*.pid; do
             [[ -f "${pid_f}" ]] || continue
-            local t; t="$(basename "${pid_f}" .pid)"
-            stop_service_in_container "${name}" "${t}" 5 || true
+            stop_service_in_container "${name}" "$(basename "${pid_f}" .pid)" 5 || true
         done
     fi
+    run_with_spinner "Removing container" podman rm -f -t 10 "${name}"
+    _release_container_lock "${name}"
 
-    log_step "Removing container '${name}'..."
-    run_with_spinner "Removing container" distrobox rm --force "${name}"
-
-    if [[ "${purge_data}" -eq 1 ]]; then
-        log_step "Purging data directory ${home_dir}..."
-        run_with_spinner "Deleting files" rm -rf "${home_dir}"
-        steps_end
+    if (( purge_data == 1 )); then
+        # The name was validated above: it belongs to an existing container of ours
+        run_with_spinner "Deleting files" rm -rf -- "${BASE_DIR:?}/${name:?}"
         log_success "Container '${name}' and data directory purged."
     else
-        log_step "Skipping data directory purge (data preserved)..."
-        steps_end
         log_success "Container '${name}' removed."
         log_info    "Data preserved at : ${home_dir}"
         log_info    "To restore        : localai.sh container new ${name}"

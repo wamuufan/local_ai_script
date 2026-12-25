@@ -5,6 +5,19 @@
 
 set -euo pipefail
 
+TOOL_TITLE[iopaint]="IOPaint"
+TOOL_DESC[iopaint]="AI image inpainting and object removal"
+TOOL_PORT[iopaint]=8082
+TOOL_PORT_KEY[iopaint]=IOPAINT_PORT
+TOOL_PATHS[iopaint]="iopaint .iopaint.env .iopaint.user.env"
+TOOL_DATA[iopaint]="iopaint/models"
+TOOL_VENV[iopaint]=iopaint/.venv
+TOOL_PACKAGES[iopaint]="python3 python3-venv python3-dev python3-pip git curl ca-certificates zstd lz4 pigz tar gzip unzip xz-utils libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev ffmpeg procps pciutils jq libzstd-dev libtcmalloc-minimal4"
+TOOL_PROC[iopaint]="iopaint start"
+
+tool_version_iopaint() { venv_package_version "$1" iopaint iopaint; }
+latest_revision_iopaint() { _pypi_latest iopaint; }
+
 install_iopaint() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
@@ -22,16 +35,10 @@ install_iopaint() {
     steps_begin 4
 
     log_step "Installing system dependencies..."
-    ensure_base_packages "${container}" \
-        python3 python3-venv python3-dev python3-pip \
-        git curl ca-certificates \
-        zstd lz4 pigz tar gzip unzip xz-utils \
-        libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev \
-        ffmpeg procps pciutils jq libzstd-dev \
-        libtcmalloc-minimal4
+    ensure_base_packages "${container}" ${TOOL_PACKAGES[iopaint]}
 
     log_step "Creating Python virtual environment..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         mkdir -p '${iopaint_dir}'
@@ -40,7 +47,7 @@ install_iopaint() {
     "
 
     log_step "Installing Python dependencies (PyTorch & IOPaint)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -74,7 +81,7 @@ export IOPAINT_DEFAULT_DEVICE="${default_device}"
 EOF
 
     log_step "Verifying IOPaint installation..."
-    if ! distrobox enter "${container}" -- bash -c "source '${iopaint_dir}/.venv/bin/activate' && command -v iopaint &>/dev/null"; then
+    if ! container_exec "${container}" bash -c "source '${iopaint_dir}/.venv/bin/activate' && command -v iopaint &>/dev/null"; then
         die "IOPaint verification failed. Installation may be incomplete."
     fi
     steps_end
@@ -85,10 +92,7 @@ EOF
     log_info    "Web UI         : http://localhost:8082  (after start)"
 }
 
-is_installed_iopaint() {
-    local h="${BASE_DIR}/$1"
-    [[ -d "${h}/iopaint" || -d "${h}/.iopaint" ]]
-}
+is_installed_iopaint() { [[ -x "${BASE_DIR}/$1/iopaint/.venv/bin/iopaint" ]]; }
 
 update_iopaint() {
     local container="$1"
@@ -97,7 +101,7 @@ update_iopaint() {
     log_header "Updating IOPaint → ${container}"
     steps_begin 1
     log_step "Updating IOPaint package via pip..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         ${CONTAINER_HELPERS}
         export LOCALAI_IGNORE_REQUIRES_PYTHON='${LOCALAI_IGNORE_REQUIRES_PYTHON:-0}'
@@ -117,7 +121,7 @@ start_iopaint() {
     local home_dir="${BASE_DIR}/${container}"
     local iopaint_dir="${home_dir}/iopaint"
     local pid_f; pid_f="$(pid_file "${container}" "iopaint")"
-    local log_f="${LOG_DIR}/${container}/iopaint.log"
+    local log_f; log_f="$(service_log_file "${container}" iopaint)"
 
     local user_env="${home_dir}/.iopaint.user.env"
     local active_conf
@@ -166,7 +170,7 @@ start_iopaint() {
         source '${home_dir}/.iopaint.user.env' 2>/dev/null || true
         source '${iopaint_dir}/.venv/bin/activate'
         nohup iopaint start \
-            --host \"\${IOPAINT_HOST:-0.0.0.0}\" \
+            --host \"\${IOPAINT_HOST:-127.0.0.1}\" \
             --port \"\${IOPAINT_PORT:-${target_port}}\" \
             --model \"\${IOPAINT_MODEL:-lama}\" \
             --model-dir \"\${IOPAINT_MODEL_DIR:-\${IOPAINT_DIR}/models}\" \
@@ -185,15 +189,8 @@ stop_iopaint() {
 
 uninstall_iopaint() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
 
     log_header "Uninstalling IOPaint ← ${container}"
-    stop_iopaint "${container}" || true
-
-    steps_begin 1
-    log_step "Removing IOPaint application directory and virtualenv..."
-    run_with_spinner "Removing IOPaint files" rm -rf "${home_dir}/iopaint" "${home_dir}/.iopaint.env" "${home_dir}/.iopaint.user.env"
-    steps_end
-
+    run_with_spinner "Removing IOPaint files" remove_app_files "${container}" iopaint
     log_success "IOPaint uninstalled from '${container}'."
 }

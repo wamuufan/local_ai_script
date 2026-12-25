@@ -5,20 +5,90 @@
 
 set -euo pipefail
 
+TOOL_TITLE[ollama]="Ollama"
+TOOL_DESC[ollama]="Local LLM runtime (Llama, Mistral, Gemma, Qwen, etc.)"
+TOOL_PORT[ollama]=11434
+TOOL_PORT_KEY[ollama]=OLLAMA_HOST
+TOOL_ENV[ollama]=.ollama/user.env
+TOOL_PATHS[ollama]=".ollama"
+TOOL_DATA[ollama]=".ollama/models .ollama/id_ed25519 .ollama/id_ed25519.pub"
+TOOL_PACKAGES[ollama]="curl ca-certificates zstd lz4 pigz tar gzip unzip xz-utils procps pciutils jq libzstd-dev libtcmalloc-minimal4"
+TOOL_PROC[ollama]="ollama serve"
+TOOL_SYSTEM[ollama]=1
+TOOL_SKIP_CURRENT[ollama]=1
+
+tool_version_ollama() {
+    # Asking the binary would start a stopped container; use the record instead
+    if container_running "$1"; then
+        podman exec --user "$(id -u):$(id -g)" "$1" ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | tail -n 1
+    else
+        state_get "$1" ollama version
+    fi
+}
+
+latest_revision_ollama() {
+    git ls-remote --tags --refs https://github.com/ollama/ollama.git 2>/dev/null \
+        | sed -n 's#.*refs/tags/v\([0-9][0-9.]*\)$#\1#p' | sort -V | tail -n 1
+}
+
+# ------------------------------------------------------------------------------
+# MLX ENGINE (runs NVFP4 models; optional, `install --with-mlx`)
+# ------------------------------------------------------------------------------
+# The official installer neither ships it nor keeps it: it empties
+# /usr/local/lib/ollama on every run. The marker file makes us add it again.
+_ollama_mlx_marker() { echo "${BASE_DIR}/$1/.ollama/with-mlx"; }
+
+_install_ollama_mlx() {
+    container_exec "$1" bash -c '
+        set -euo pipefail
+        dir=/usr/local/lib/ollama
+        # The last line is the installed program; a running older server is listed first
+        version="$(ollama --version 2>/dev/null | grep -oE "[0-9]+\.[0-9]+\.[0-9]+[^ ]*" | tail -n 1)"
+        if [[ "$(cat "${dir}/.mlx-version" 2>/dev/null || true)" == "${version}" ]]; then
+            echo "     MLX engine ${version} is already installed, skipping."
+            exit 0
+        fi
+        tmp="${dir}/.mlx-new"
+        trap "sudo -n rm -r -f ${tmp}" EXIT
+        sudo -n rm -r -f "${tmp}"
+        sudo -n mkdir -p "${tmp}"
+        curl -fL --progress-bar "https://github.com/ollama/ollama/releases/download/v${version}/ollama-linux-amd64-mlx.tar.zst" \
+            | zstd -dc | sudo -n tar -xf - -C "${tmp}"
+        for new in "${tmp}"/lib/ollama/mlx_*; do
+            [[ -e "${new}/libmlxc.so" ]] || { echo "     Unexpected archive layout." >&2; exit 1; }
+            sudo -n rm -r -f "${dir}/${new##*/}"
+            sudo -n mv "${new}" "${dir}/"
+        done
+        # Headers the engine compiles against at runtime
+        if [[ -d "${tmp}/lib/ollama/include" ]]; then
+            sudo -n rm -r -f "${dir}/include"
+            sudo -n mv "${tmp}/lib/ollama/include" "${dir}/"
+        fi
+        echo "${version}" | sudo -n tee "${dir}/.mlx-version" >/dev/null
+        echo "     MLX engine ${version} installed."
+    '
+}
+
 install_ollama() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
 
     log_header "Installing Ollama → ${container}"
-    steps_begin 4
+    local with_mlx=0
+    if [[ "${LOCALAI_WITH_MLX:-0}" == 1 || -f "$(_ollama_mlx_marker "${container}")" ]]; then with_mlx=1; fi
+    if (( with_mlx == 1 )); then
+        container_has_gpu "${container}" || die "The MLX engine needs an NVIDIA GPU, but '${container}' has no access to one."
+        [[ "$(uname -m)" == x86_64 ]] || die "Ollama publishes the MLX engine for x86-64 only."
+    fi
+    steps_begin $(( 4 + with_mlx ))
 
     log_step "Installing system dependencies..."
-    ensure_base_packages "${container}" curl ca-certificates zstd lz4 pigz tar gzip unzip xz-utils procps pciutils jq libzstd-dev libtcmalloc-minimal4
+    ensure_base_packages "${container}" ${TOOL_PACKAGES[ollama]}
 
     log_step "Downloading and running official Ollama installer (~1.5 GB, progress bar below)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
-        if command -v ollama &>/dev/null; then
+        if [[ '${LOCALAI_REPAIR:-0}' != 1 ]] && command -v ollama &>/dev/null; then
             echo '     Ollama is already installed, skipping.'
             ollama --version
             exit 0
@@ -37,19 +107,30 @@ export OLLAMA_MODELS="${home_dir}/.ollama/models"
 EOF
 
     log_step "Verifying Ollama installation..."
-    if ! distrobox enter "${container}" -- bash -c "command -v ollama &>/dev/null && ollama --version"; then
+    if ! container_exec "${container}" bash -c "command -v ollama &>/dev/null && ollama --version"; then
         die "Ollama verification failed. Installation may be incomplete."
+    fi
+
+    if (( with_mlx == 1 )); then
+        log_step "Adding the MLX engine for NVFP4 models (1.1 GB, progress bar below)..."
+        _install_ollama_mlx "${container}" || die "Could not install the MLX engine."
+        touch "$(_ollama_mlx_marker "${container}")"
     fi
     steps_end
 
     log_success "Ollama installed successfully in '${container}'."
     log_info    "Data directory : ${home_dir}/.ollama"
-    log_warn    "Note: Systemd is disabled inside Distrobox containers."
     log_info    "Start Ollama using: localai.sh start ${container}:ollama"
     log_info    "Pull a model   : localai.sh model pull ${container}:ollama llama3.2"
+    if (( with_mlx == 1 )); then
+        log_info    "NVFP4 example  : localai.sh model pull ${container}:ollama qwen3.5:4b-nvfp4"
+        if [[ "$(get_tool_status_in_container "${container}" ollama)" == running* ]]; then
+            log_warn "Ollama is running without the new engine. Apply with: localai.sh restart ${container}:ollama"
+        fi
+    fi
 }
 
-is_installed_ollama() { [[ -d "${BASE_DIR}/$1/.ollama" ]]; }
+is_installed_ollama() { [[ -f "${BASE_DIR}/$1/.ollama/ollama.env" ]]; }
 
 pull_model_ollama() {
     local container="$1"
@@ -70,7 +151,7 @@ pull_model_ollama() {
     fi
 
     log_header "Pulling Ollama Model: ${model} → ${container}"
-    distrobox enter "${container}" -- bash -c 'source "$1/.ollama/ollama.env" 2>/dev/null || true; source "$1/.ollama/user.env" 2>/dev/null || true; ollama pull "$2"' _ "${home_dir}" "${model}"
+    container_exec "${container}" bash -c 'source "$1/.ollama/ollama.env" 2>/dev/null || true; source "$1/.ollama/user.env" 2>/dev/null || true; ollama pull "$2"' _ "${home_dir}" "${model}"
 }
 
 list_models_ollama() {
@@ -87,26 +168,34 @@ list_models_ollama() {
     fi
 
     log_header "Ollama Models in '${container}'"
-    distrobox enter "${container}" -- bash -c 'source "$1/.ollama/ollama.env" 2>/dev/null || true; source "$1/.ollama/user.env" 2>/dev/null || true; ollama list' _ "${home_dir}"
+    container_exec "${container}" bash -c 'source "$1/.ollama/ollama.env" 2>/dev/null || true; source "$1/.ollama/user.env" 2>/dev/null || true; ollama list' _ "${home_dir}"
 }
 
 update_ollama() {
     local container="$1"
     log_header "Updating Ollama → ${container}"
-    steps_begin 2
+    local with_mlx=0
+    if [[ -f "$(_ollama_mlx_marker "${container}")" ]]; then with_mlx=1; fi
+    steps_begin $(( 2 + with_mlx ))
     log_step "Downloading and installing latest Ollama release (progress bar below)..."
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
-        old=\$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+        old=\$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1 || true)
         echo \"     Current version: \${old:-unknown}\"
         curl -fsSL https://ollama.com/install.sh | sh
-        new=\$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+        new=\$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1 || true)
         if [[ \"\${old}\" == \"\${new}\" ]]; then
             echo \"     Ollama is already up to date (\${new}).\"
         else
             echo \"     Ollama upgraded: \${old:-unknown} → \${new:-unknown}\"
         fi
     "
+    if (( with_mlx == 1 )); then
+        log_step "Updating the MLX engine for NVFP4 models (1.1 GB, progress bar below)..."
+        # Ollama itself is fine without it, so this is not a failed update
+        _install_ollama_mlx "${container}" \
+            || log_warn "NVFP4 models will not run until this succeeds: localai.sh install --with-mlx ${container}:ollama"
+    fi
     log_step "Checking if a restart is needed..."
     if [[ "$(get_tool_status_in_container "${container}" ollama)" == running* ]]; then
         log_warn "Ollama is running with the old version. Apply with: localai.sh restart ${container}:ollama"
@@ -121,7 +210,7 @@ start_ollama() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
     local pid_f; pid_f="$(pid_file "${container}" "ollama")"
-    local log_f="${LOG_DIR}/${container}/ollama.log"
+    local log_f; log_f="$(service_log_file "${container}" ollama)"
 
     local user_env="${home_dir}/.ollama/user.env"
     mkdir -p "${home_dir}/.ollama"
@@ -165,19 +254,15 @@ stop_ollama() {
 
 uninstall_ollama() {
     local container="$1"
-    local home_dir="${BASE_DIR}/${container}"
 
     log_header "Uninstalling Ollama ← ${container}"
-    steps_begin 3
-    log_step "Stopping Ollama if running..."
-    stop_ollama "${container}" || true
-
-    log_step "Removing Ollama binary and configuration..."
-    distrobox enter "${container}" -- bash -c "sudo -n rm -f /usr/local/bin/ollama 2>/dev/null || rm -f /usr/local/bin/ollama 2>/dev/null" || true
-
-    log_step "Removing user directory and environment files (including downloaded models)..."
-    run_with_spinner "Deleting ${home_dir}/.ollama" rm -rf "${home_dir}/.ollama"
-    steps_end
-
+    # The installer puts the binary and its GPU libraries (several GB) in /usr/local
+    if ! container_exec "${container}" bash -c "
+        sudo -n rm -f /usr/local/bin/ollama && sudo -n rm -r -f /usr/local/lib/ollama
+        ! command -v ollama >/dev/null
+    "; then
+        die "Could not remove the Ollama program from '${container}'."
+    fi
+    run_with_spinner "Removing Ollama files" remove_app_files "${container}" ollama
     log_success "Ollama uninstalled from '${container}'."
 }

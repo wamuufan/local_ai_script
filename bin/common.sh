@@ -16,6 +16,37 @@ fi
 readonly BASE_DIR="${HOME}/.local/containers"
 readonly BASE_IMAGE="docker.io/library/ubuntu:26.04"
 
+# ------------------------------------------------------------------------------
+# TOOL METADATA (filled in by bin/tools/<tool>.sh; every entry is optional)
+# ------------------------------------------------------------------------------
+declare -gA TOOL_TITLE=()         # Display name
+declare -gA TOOL_DESC=()          # One-line description
+declare -gA TOOL_PORT=()          # Default port
+declare -gA TOOL_PORT_KEY=()      # localai.conf key holding the port (or host:port)
+declare -gA TOOL_ENV=()           # Generated env file, relative to container home
+declare -gA TOOL_PATHS=()         # Everything the tool owns in the container home
+declare -gA TOOL_DATA=()          # User data inside TOOL_PATHS: kept by uninstall
+declare -gA TOOL_PACKAGES=()      # Ubuntu packages the tool needs in the container
+declare -gA TOOL_VENV=()          # Virtual environment (enables rollback)
+declare -gA TOOL_REPO=()          # Git checkout rolled back with the venv
+declare -gA TOOL_PROC=()          # Regex matching the service command line
+declare -gA TOOL_SYSTEM=()        # 1 = also installs files outside the home
+declare -gA TOOL_SKIP_CURRENT=()  # 1 = skip update when version equals latest
+
+# Podman looks for GPU descriptions (CDI) in system directories only. Add the
+# user's own directory so none of this needs root (read by Podman 5.2 and newer).
+readonly CDI_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/cdi"
+_setup_podman_config() {
+    [[ -z "${CONTAINERS_CONF_OVERRIDE:-}" ]] && command -v nvidia-smi &>/dev/null || return 0
+    local conf="${HOME}/.local/share/localai/containers.conf"
+    if [[ ! -f "${conf}" ]] || ! grep -qF "\"${CDI_DIR}\"" "${conf}"; then
+        mkdir -p "$(dirname "${conf}")"
+        printf '# Written by localai.sh\n[engine]\ncdi_spec_dirs = ["/etc/cdi", "/var/run/cdi", "%s"]\n' "${CDI_DIR}" > "${conf}"
+    fi
+    export CONTAINERS_CONF_OVERRIDE="${conf}"
+}
+_setup_podman_config
+
 # PID file path helper (inside the container's home so host can read it)
 pid_file() {
     local container="$1" tool="$2"
@@ -29,6 +60,24 @@ else
     readonly LOG_DIR="${HOME}/.local/share/localai/log"
 fi
 
+# Service logs are written from inside the container, so they live in its home
+# directory. log/<container> links there.
+service_log_file() { echo "${BASE_DIR}/$1/.logs/${2,,}.log"; }
+
+ensure_service_log_dir() {
+    local dir="${BASE_DIR}/$1/.logs" link="${LOG_DIR}/$1" f
+    mkdir -p "${dir}"
+    [[ -L "${link}" ]] && return 0
+    if [[ -d "${link}" ]]; then
+        # Logs written by older versions
+        for f in "${link}"/*; do
+            [[ -f "${f}" && ! -e "${dir}/${f##*/}" ]] && mv "${f}" "${dir}/"
+        done
+        rmdir "${link}" 2>/dev/null || return 0
+    fi
+    ln -s "${dir}" "${link}" 2>/dev/null || true
+}
+
 get_log_file() {
     echo "${LOG_DIR}/localai_$(date '+%Y-%m-%d').jsonl"
 }
@@ -41,7 +90,7 @@ _json_escape() {
     local str="$1"
     if require_cmd jq; then
         printf '%s' "$str" | jq -Rsa '.' | sed 's/^"//;s/"$//'
-        return
+        return 0   # a bare "return" inside an EXIT trap would return the script's own exit code
     fi
     str="${str//\\/\\\\}"
     str="${str//\"/\\\"}"
@@ -88,7 +137,8 @@ fi
 log_info()    { log_to_file "INFO" "$*"; printf "${CYAN}[INFO]${RESET}    %s\n"    "$*"; }
 log_success() { log_to_file "SUCCESS" "$*"; printf "${GREEN}[SUCCESS]${RESET} %s\n"   "$*"; }
 log_warn()    { log_to_file "WARN" "$*"; printf "${YELLOW}[WARN]${RESET}    %s\n"  "$*"; }
-log_error()   { log_to_file "ERROR" "$*"; printf "${RED}[ERROR]${RESET}   %s\n"     "$*" >&2; }
+_LAST_ERROR=""
+log_error()   { _LAST_ERROR="$*"; log_to_file "ERROR" "$*"; printf "${RED}[ERROR]${RESET}   %s\n"     "$*" >&2; }
 log_debug()   { if [[ "${LOCALAI_VERBOSE:-0}" == "1" ]]; then log_to_file "DEBUG" "$*"; printf "${DIM}[DEBUG]   %s${RESET}\n" "$*"; fi; }
 # Plain (un-numbered) action line — used by nested helpers (start/stop/etc.)
 log_action()  { log_to_file "STEP" "$*"; printf "${BOLD}${CYAN} ──▶${RESET} %s\n"  "$*"; }
@@ -234,35 +284,114 @@ is_port_in_use() {
     fi
 }
 
-get_all_containers() {
-    if ! require_cmd distrobox; then
-        return 0
-    fi
-    local list
-    list="$(distrobox list --no-color 2>/dev/null)" || return 0
-    echo "${list}" | awk -F'|' 'NR>1 {
-        gsub(/^[ \t]+|[ \t]+$/, "", $2)
-        if ($2 ~ /^[a-zA-Z0-9_.-]+$/ && $2 != "NAME") print $2
-    }'
+_podman_names() { podman ps -a "$@" --format '{{.Names}}' 2>/dev/null || true; }
+
+get_all_containers() { _podman_names --filter label=localai.managed=true; }
+
+check_container_exists() { podman container exists "$1" 2>/dev/null; }
+
+is_managed_container() {
+    [[ "$(podman inspect -f '{{index .Config.Labels "localai.managed"}}' "$1" 2>/dev/null || true)" == "true" ]]
 }
 
-check_container_exists() {
-    local name="$1"
-    if ! require_cmd distrobox; then
+# Containers made by older versions with Distrobox: home is ~/.local/containers/<name>
+is_legacy_container() {
+    local home_dir="${BASE_DIR}/$1" info real
+    [[ -n "$1" && -d "${home_dir}" ]] || return 1
+    info="$(podman inspect -f '{{index .Config.Labels "manager"}}{{println}}{{range .Mounts}}{{println .Source}}{{end}}{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null)" || return 1
+    grep -Fxq "distrobox" <<< "${info}" || return 1
+    real="$(realpath "${home_dir}" 2>/dev/null || echo "${home_dir}")"
+    grep -Fxq -e "${home_dir}" -e "${real}" -e "HOME=${home_dir}" -e "HOME=${real}" <<< "${info}"
+}
+
+get_legacy_containers() {
+    local name
+    for name in $(_podman_names); do
+        if is_legacy_container "${name}"; then echo "${name}"; fi
+    done
+}
+
+hint_legacy_containers() {
+    local name
+    for name in $(get_legacy_containers); do
+        log_warn "'${name}' still uses Distrobox. Convert it (data is kept) with: localai.sh container migrate ${name}"
+    done
+}
+
+ensure_container_running() {
+    local container="$1"
+    container_running "${container}" && return 0
+    log_debug "Starting container '${container}'..." >&2
+    # The GPU description must match the current driver, so refresh it first
+    if [[ "$(podman inspect -f '{{index .Config.Labels "localai.gpu"}}' "${container}" 2>/dev/null || true)" == "true" ]]; then
+        ensure_nvidia_host_ready >&2
+    fi
+    if ! podman start "${container}" >/dev/null; then
+        log_error "Container '${container}' could not be started."
         return 1
     fi
-    get_all_containers | grep -Fxq -- "$name"
+}
+
+# container_exec [--root] <container> <command...>
+# Runs a command as the host user (or container root), starting the container if needed.
+container_exec() {
+    local -a flags=(--user "$(id -u):$(id -g)")
+    if [[ "$1" == "--root" ]]; then flags=(--user 0:0 --env HOME=/root); shift; fi
+    local container="$1"; shift
+    ensure_container_running "${container}" || return 1
+    [[ -t 0 && -t 1 ]] && flags+=(--interactive --tty --env "TERM=${TERM:-xterm}")
+    podman exec "${flags[@]}" "${container}" "$@"
+}
+
+container_running() {
+    [[ "$(podman inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" == "true" ]]
 }
 
 assert_container_exists() {
     local name="$1"
-    if ! check_container_exists "$name"; then
-        die "Container '${name}' not found. Create it first: localai.sh container new ${name}"
+    require_cmd podman || die "podman not found. Run: localai.sh doctor"
+    check_container_exists "${name}" || die "Container '${name}' not found. Create it first: localai.sh container new ${name}"
+    is_managed_container "${name}" && return 0
+    is_legacy_container "${name}" && die "'${name}' still uses Distrobox. Convert it (data is kept) with: localai.sh container migrate ${name}"
+    die "Container '${name}' was not created by localai.sh, so it will not be touched."
+}
+
+# Launches from the application menu have no terminal: show desktop messages instead
+# and keep the output in log/open.log
+_FROM_MENU=0
+detect_menu_launch() {
+    [[ -t 0 || -t 1 || -t 2 ]] && return 0
+    [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] || return 0
+    _FROM_MENU=1
+    exec > "${LOG_DIR}/open.log" 2>&1
+}
+
+notify_desktop() {
+    [[ "${_FROM_MENU}" == 1 ]] && command -v notify-send &>/dev/null || return 0
+    notify-send --app-name=LocalAI LocalAI "$1" >/dev/null 2>&1 || true
+}
+
+# Yes/no question. Anything but a clear answer is asked again; no input means no.
+confirm() {
+    local answer="" junk
+    if [[ -t 0 ]]; then
+        # Drop input that arrived before the question (e.g. the rest of a pasted
+        # block of commands), which would otherwise become part of the answer
+        while read -r -s -n 1000 -t 0.1 junk; do :; done
     fi
+    while :; do
+        printf "${YELLOW}%s [y/N]: ${RESET}" "$1"
+        read -r answer || return 1
+        case "${answer,,}" in
+            y|yes) return 0 ;;
+            ""|n|no) return 1 ;;
+        esac
+        printf "Please answer y or n.\n"
+    done
 }
 
 container_has_gpu() {
-    distrobox enter "$1" -- bash -c "command -v nvidia-smi &>/dev/null && nvidia-smi -L &>/dev/null" 2>/dev/null
+    container_exec "$1" bash -c "command -v nvidia-smi && nvidia-smi -L" &>/dev/null
 }
 
 ensure_nvidia_host_ready() {
@@ -280,11 +409,17 @@ ensure_nvidia_host_ready() {
         log_warn "Host /dev/nvidia-uvm device is missing (possible kernel/driver version mismatch after system update). A system reboot may be required for CUDA."
     fi
 
-    # 2. Auto-generate user-space rootless CDI specification in ~/.config/cdi/nvidia.yaml (zero sudo required)
+    # 2. Describe the GPU for Podman (CDI). Regenerated on every start because it
+    #    lists driver files by version. Written aside first so a failure cannot
+    #    leave a broken file.
     if require_cmd nvidia-ctk; then
-        local user_cdi="${XDG_CONFIG_HOME:-${HOME}/.config}/cdi/nvidia.yaml"
-        mkdir -p "$(dirname "${user_cdi}")" 2>/dev/null || true
-        nvidia-ctk cdi generate --output="${user_cdi}" >/dev/null 2>&1 || true
+        local tmp="${CDI_DIR%/*}/.localai-nvidia-cdi.yaml"
+        mkdir -p "${CDI_DIR}" 2>/dev/null || true
+        if nvidia-ctk cdi generate --format=yaml --output="${tmp}" >/dev/null 2>&1 && [[ -s "${tmp}" ]]; then
+            mv "${tmp}" "${CDI_DIR}/nvidia.yaml"
+        else
+            rm -f "${tmp}"
+        fi
     fi
 }
 
@@ -293,7 +428,7 @@ ensure_base_packages() {
     shift
     local -a pkgs=("$@")
     (( ${#pkgs[@]} == 0 )) && return 0
-    distrobox enter "${container}" -- bash -c "
+    container_exec "${container}" bash -c "
         set -e
         export DEBIAN_FRONTEND=noninteractive
         needed=()
@@ -316,7 +451,7 @@ ensure_base_packages() {
 
 # Shell helpers that run INSIDE the container (native Python venv creation;
 # PyTorch install with automatic GPU/CPU selection).
-# Usage:  distrobox enter c -- bash -c "${CONTAINER_HELPERS}
+# Usage:  container_exec c bash -c "${CONTAINER_HELPERS}
 #             ensure_python_venv <venv_dir>
 #             pip_install_torch torch torchvision ..."
 readonly CONTAINER_HELPERS='
