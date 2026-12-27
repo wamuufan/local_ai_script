@@ -45,7 +45,6 @@ cmd_doctor() {
     fi
     _doctor_check_dep "git"       "Git"             "apt install git" || all_ok=false
     _doctor_check_dep "curl"      "curl"            "apt install curl" || all_ok=false
-    _doctor_check_dep "zstd"      "zstd"            "apt install zstd" || all_ok=false
 
     printf "\n${BOLD}Optional / GPU:${RESET}\n"
     _doctor_check_dep "nvidia-smi" "nvidia-smi (GPU)"  "Install NVIDIA drivers + Container Toolkit" "true" || true

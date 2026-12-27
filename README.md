@@ -58,7 +58,7 @@
 
 `localai.sh` is a modular Bash environment management tool that lets you create separate AI workspaces on your local machine. Each workspace is a rootless Podman container built on **Ubuntu 26.04** with its own home directory, keeping your host system clean and your AI projects reproducible.
 
-All containers are NVIDIA-passthrough enabled out of the box. Model files, outputs, logs, and virtual environments are stored in a dedicated directory that **survives container deletion**.
+Containers get access to the NVIDIA GPU if there is one (unless created with `--cpu-only`). Model files, outputs, logs, and virtual environments are stored in a dedicated directory that **survives container deletion**.
 
 ---
 
@@ -84,7 +84,7 @@ All containers are NVIDIA-passthrough enabled out of the box. Model files, outpu
 | Dependency | Purpose | Install |
 |---|---|---|
 | `podman` | Container runtime | `sudo apt install podman` |
-| `bash` ≥ 4.0 | Script runtime | Pre-installed on most Linux distros |
+| `bash` ≥ 4.4 | Script runtime | Pre-installed on most Linux distros |
 | `curl` | Downloading installers | `sudo apt install curl` |
 | `git` | Cloning repositories | `sudo apt install git` |
 
@@ -94,7 +94,7 @@ All containers are NVIDIA-passthrough enabled out of the box. Model files, outpu
 |---|---|
 | `nvidia-smi` | GPU passthrough & CUDA detection |
 | `nvidia-ctk` | GPU access (package `nvidia-container-toolkit`); the GPU description in `~/.config/cdi/nvidia.yaml` is refreshed automatically |
-| `nvcc` | CUDA compilation inside containers |
+| `nvcc` | Only reported by `doctor`; containers do not use the host's CUDA toolkit |
 
 > Run `localai.sh doctor` to automatically check all dependencies.
 
@@ -163,7 +163,7 @@ localai.sh start image-gen:comfyui
 
 The following flags can precede any command:
 
-- `-v`, `--verbose` : Enable detailed debug output and trace execution.
+- `-v`, `--verbose` : Show debug messages.
 - `-c <file>`, `--config <file>` : Specify a custom configuration file path (defaults to auto-detecting `localai.conf`).
 
 ```bash
@@ -183,8 +183,9 @@ localai.sh doctor
 
 **Checks performed:**
 - `podman`, `git`, `curl` (required)
-- `nvidia-smi`, `nvcc` (optional, for GPU workloads)
-- Base directory `~/.local/containers/`
+- Rootless Podman works
+- `nvidia-smi`, `nvidia-ctk`, `nvcc` (optional, for GPU workloads), GPU device and description
+- Base directory `~/.local/containers/` and free disk space
 - Total number of existing containers
 
 ---
@@ -216,6 +217,8 @@ localai.sh container migrate <name> [-y] [--cpu-only]
 
 Models, chats and Python environments are reused in place; system packages and Ollama are installed again. The old container is renamed to `<name>-distrobox-old` and kept until you delete it with `podman rm <name>-distrobox-old`. If anything fails, it is put back. Packages you had installed by hand with `apt` are listed at the end so you can add them again.
 
+Unlike Distrobox, the new container cannot see the rest of your home directory. Links that lead out of `~/.local/containers/<name>/` (such as a models folder kept elsewhere) are therefore broken inside it; `migrate` and `start` list them. Move the real folder into the container's home and leave a link at its old place.
+
 ---
 
 ### `container list`
@@ -244,6 +247,8 @@ To restore a removed container while reusing existing data:
 ```bash
 localai.sh container new <name>   # data in ~/.local/containers/<name>/ is reused automatically
 ```
+
+Python based tools work again right away. Ollama lives outside the home directory, so run `install <name>:ollama` once more; its models are kept.
 
 ---
 
@@ -305,6 +310,7 @@ localai.sh update [--force] [--ignore-requires-python] <container>:<tool1,tool2,
 ```
 
 **Options:**
+- `--force`: Update even if the latest version is already installed (only Ollama is skipped otherwise).
 - `--ignore-requires-python`: Explicitly instruct `pip` to ignore `Requires-Python` version constraints during tool upgrades. (Automatic fallback to `--ignore-requires-python` is also triggered if a standard pip update fails due to Python version limits).
 
 **What it does per tool:**
@@ -312,7 +318,7 @@ localai.sh update [--force] [--ignore-requires-python] <container>:<tool1,tool2,
 - **ComfyUI**: Performs `git pull --ff-only` for ComfyUI (and ComfyUI-Manager if installed) and syncs requirements via `pip install -r requirements.txt`.
 - **Open WebUI**: Upgrades the package and its dependencies, then checks that none is missing.
 - **IOPaint**: Runs `pip install --upgrade iopaint` inside its virtual environment.
-- **Whisper**: Upgrades pip tooling, dependencies, and `speaches`.
+- **Whisper**: Installs the latest `speaches` source from GitHub and upgrades its dependencies.
 
 **Examples:**
 ```bash
@@ -413,7 +419,7 @@ localai.sh restart my-ai-lab:all
 
 ### `status`
 
-Displays the runtime status (running PID, listening ports, health, memory usage) of services. If invoked without arguments, prints a tree of all containers and tools. Supports `<container>:all`.
+Displays whether services are running (with PID), stopped or incompletely installed. For memory usage see [memory](#memory). If invoked without arguments, prints a tree of all containers and tools. Supports `<container>:all`.
 
 ```bash
 # Tree view of all containers and services:
@@ -522,7 +528,7 @@ localai.sh model list speech:whisper
 
 ### `transcribe`
 
-Transcribes audio files into text using the Whisper (Speaches) service inside a container. If the Whisper service is currently stopped, it starts it temporarily for the transcription request.
+Transcribes audio files into text using the Whisper (Speaches) service inside a container. If the Whisper service is currently stopped, it is started for the request and stopped again afterwards. A model has to be downloaded first (`localai.sh model pull`).
 
 ```bash
 localai.sh transcribe <container>:whisper <audio_file> [--lang <lang>] [--format <format>]
@@ -530,7 +536,7 @@ localai.sh transcribe <container>:whisper <audio_file> [--lang <lang>] [--format
 
 **Options:**
 - `--lang <lang>` (or `--language <lang>`): Spoken language code (e.g., `en`, `tr`, `de`, `fr`). Defaults to auto-detection.
-- `--format <format>`: Output response format (e.g., `json`, `text`, `srt`, `vtt`). Default: `json`. The transcription output is written to `<audio_file>.<format>`.
+- `--format <format>`: Output format: `json`, `verbose_json`, `text`, `srt` or `vtt`. Default: `json`. The transcription output is written to `<audio_file>.<format>`.
 
 **Examples:**
 ```bash
@@ -619,13 +625,15 @@ localai.sh memory clean [<container>] [--all|--vram|--ram|--cache]
 │   │   ├── .venv/                  # Python virtual environment (Ubuntu 26.04 python3-venv)
 │   │   └── models/                 # Downloaded HuggingFace STT models
 │   │
-│   ├── .localai.env                # Base container environment configuration
-│   └── .<tool>.user.env            # User/config overrides per tool
+│   ├── .logs/                      # Service logs (log/<container> links here)
+│   ├── .localai/state/             # Install records: version, state, previous version
+│   ├── .<tool>.env                 # Generated at install (Ollama: .ollama/ollama.env)
+│   └── .<tool>.user.env            # Generated from localai.conf at every start (Ollama: .ollama/user.env)
 │
 <project-root>/
 ├── localai.conf                    # Unified configuration & memory profile
 └── log/
-    ├── <container>/                # Per-container service logs
+    ├── <container>/                # Link to the container's .logs/ directory
     │   ├── ollama.log
     │   ├── comfyui.log
     │   ├── openwebui.log
@@ -642,8 +650,8 @@ localai.sh memory clean [<container>] [--all|--vram|--ram|--cache]
 
 This means:
 - Downloaded AI models survive container deletion
-- Virtual environments and installed packages survive container deletion
-- You can recreate a container and instantly resume where you left off
+- Python virtual environments survive container deletion
+- System packages and the Ollama program do not: `container new` puts the packages of your tools back and tells you which tools to install again
 
 > **Note on Moving Directories:** Python virtual environments (`.venv`) store absolute paths internally. If you move `~/.local/containers` to a different disk or symlink it elsewhere, activate the virtualenv and update paths or reinstall the tool environment.
 
@@ -712,7 +720,7 @@ localai.sh model pull llm:ollama qwen3.5:4b-nvfp4
 
 | Detail | Value |
 |---|---|
-| Source | Official PyPi `open-webui` |
+| Source | Official PyPI `open-webui` |
 | Web UI port | `8080` |
 | Environment | Dedicated Python virtual environment (`python3-venv`) |
 | Data dir | `~/.local/containers/<name>/.openwebui/data/` |
@@ -753,7 +761,7 @@ localai.sh start <container>:iopaint
 
 | Detail | Value |
 |---|---|
-| Source | PyPI `speaches` (`faster-whisper`) |
+| Source | GitHub `speaches-ai/speaches` (`faster-whisper`) |
 | API port | `8083` |
 | Environment | Dedicated Python virtual environment (`python3-venv`) |
 | PyTorch | Auto-detected: Latest CUDA (if NVIDIA GPU) or CPU-only |
@@ -823,7 +831,7 @@ localai.sh open my-ai-lab:openwebui
 | :--- | :--- | :--- |
 | `aggressive_release` | Immediate VRAM model offloading (`keep_alive=0`, `--disable-smart-memory`), single model slot (`OLLAMA_MAX_LOADED_MODELS=1`), 8-bit KV-cache (`OLLAMA_KV_CACHE_TYPE=q8_0`), VRAM desktop reservation (`OLLAMA_GPU_OVERHEAD=536870912`, `--reserve-vram 0.6`), Open WebUI embeddings on CPU (`DEVICE_TYPE=cpu`), PyTorch allocator anti-fragmentation guards, TCMalloc preloaded. | GPUs ≤ 8GB–12GB VRAM (e.g. RTX 4060 Mobile) or systems ≤ 32GB RAM |
 | `balanced_caching` | 5-minute model warm retention in Ollama (`keep_alive=5m`), ComfyUI smart memory caching active, 8-bit KV-cache (`q8_0`), single model slot, VRAM reservation (`OLLAMA_GPU_OVERHEAD=536870912`, `--reserve-vram 0.6`), Open WebUI on CPU (`DEVICE_TYPE=cpu`). | Systems with 8GB–16GB VRAM & 32GB–64GB RAM |
-| `high_performance_pinned` | Models permanently pinned in VRAM (`keep_alive=-1`), up to 4 parallel contexts, `--highvram` enabled in ComfyUI. | Dedicated AI workstations (24GB+ VRAM & 64GB+ RAM) |
+| `high_performance_pinned` | Models permanently pinned in VRAM (`keep_alive=-1`), up to 4 parallel contexts, `--highvram` enabled in ComfyUI. | Dedicated AI workstations (16GB+ VRAM & 64GB+ RAM) |
 
 ### Key 8GB VRAM Optimization Parameters
 
@@ -849,7 +857,7 @@ localai.sh config profile aggressive
 # Switch to balanced caching (5m idle retention)
 localai.sh config profile balanced
 
-# Switch to high-performance pinned mode (16GB+ / 24GB+ VRAM)
+# Switch to high-performance pinned mode (16GB+ VRAM)
 localai.sh config profile performance
 ```
 
@@ -898,7 +906,8 @@ start_mytool() {
     local container="$1"
     local home_dir="${BASE_DIR}/${container}"
     local pid_f; pid_f="$(pid_file "${container}" "mytool")"
-    local log_f="${LOG_DIR}/${container}/mytool.log"
+    # Must be inside the container's home; the log/ folder of the project is not visible there
+    local log_f; log_f="$(service_log_file "${container}" mytool)"
 
     local port="8085"
     local start_script="
@@ -940,7 +949,7 @@ Argument routing, validation, locking, install records, `open`, `--purge` and he
 
 ## Security Notes
 
-- **Secrets and Authentication Tokens**: Sensitive secrets (such as `.webui_secret_key` or API keys) should never be stored in the root git repository. Open WebUI creates and manages its authentication secret keys directly inside each container's home directory (`~/.local/containers/<name>/.openwebui/`).
+- **Secrets and Authentication Tokens**: Sensitive secrets (such as `.webui_secret_key` or API keys) should never be stored in the root git repository. Open WebUI creates and manages its authentication secret keys directly inside each container's home directory (`~/.local/containers/<name>/.webui_secret_key`).
 - **Network**: Services listen on `127.0.0.1` (this computer only). Most have no password, so set a host to `0.0.0.0` in `localai.conf` only if other devices on your network need access.
 - **What containers can reach**: Tool containers are rootless and unprivileged. They see their own `~/.local/containers/<name>/` and the NVIDIA GPU, not the rest of your files or your desktop. They do share the host network, so a malicious ComfyUI custom node could still reach services on your computer and local network.
 - **Locking & Concurrency**: Directory-based atomic locks prevent simultaneous overlapping install/update tasks across the same container instance.

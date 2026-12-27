@@ -138,8 +138,26 @@ cmd_container_new() {
     log_step "Installing base packages..."
     _container_bootstrap "${name}"
     _PENDING_OP=""
+
+    # The home directory may hold tools from an earlier container of this name.
+    # Their system packages were lost with it.
+    local tool
+    local -a reinstall=()
+    for tool in $(get_supported_tools); do
+        case "$(tool_install_state "${name}" "${tool}")" in
+            installed)
+                # shellcheck disable=SC2086
+                ensure_base_packages "${name}" ${TOOL_PACKAGES[${tool}]:-} \
+                    || log_warn "Some packages of ${tool} are missing. Repair it with: localai.sh install ${name}:${tool}"
+                ;;
+            incomplete) reinstall+=("${tool}") ;;
+        esac
+    done
     steps_end
 
+    for tool in "${reinstall[@]}"; do
+        log_warn "${tool} has to be installed again (its data is kept): localai.sh install ${name}:${tool}"
+    done
     log_success "Container '${name}' is ready."
     log_info    "Home directory : ${BASE_DIR}/${name}"
     log_info    "Enter shell    : localai.sh shell ${name}"
@@ -182,6 +200,8 @@ cmd_container_migrate() {
     log_info "Installed tools : ${tools[*]:-none}"
     log_info "Your data in ${BASE_DIR}/${name} stays where it is."
     log_info "The old container is kept as '${old}' until you delete it."
+    # Distrobox shared the whole home directory of the user; the new container does not
+    for tool in ${tools[@]+"${tools[@]}"}; do warn_outside_links "${name}" "${tool}"; done
     if (( yes == 0 )); then
         confirm "Stop its services and migrate?" || { log_info "Aborted."; return 0; }
     fi
@@ -273,6 +293,13 @@ cmd_container_list() {
     hint_legacy_containers
 }
 
+# Files written with sudo inside the container belong to a mapped user ID, which
+# only Podman's user namespace may delete.
+_delete_container_home() {
+    local dir="${BASE_DIR:?}/${1:?}"
+    rm -rf -- "${dir}" 2>/dev/null || podman unshare rm -rf -- "${dir}"
+}
+
 # ------------------------------------------------------------------------------
 # COMMAND: container rm
 # ------------------------------------------------------------------------------
@@ -311,12 +338,16 @@ cmd_container_rm() {
             stop_service_in_container "${name}" "$(basename "${pid_f}" .pid)" 5 || true
         done
     fi
+    stop_viewer "${name}" || true
     run_with_spinner "Removing container" podman rm -f -t 10 "${name}"
+    remove_desktop_entries "${name}"
     _release_container_lock "${name}"
 
     if (( purge_data == 1 )); then
         # The name was validated above: it belongs to an existing container of ours
-        run_with_spinner "Deleting files" rm -rf -- "${BASE_DIR:?}/${name:?}"
+        run_with_spinner "Deleting files" _delete_container_home "${name}" \
+            || die "Some files could not be deleted: ${home_dir}"
+        if [[ -L "${LOG_DIR}/${name}" ]]; then rm -f "${LOG_DIR}/${name}"; fi
         log_success "Container '${name}' and data directory purged."
     else
         log_success "Container '${name}' removed."

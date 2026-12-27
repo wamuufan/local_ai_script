@@ -197,11 +197,11 @@ memory_clean() {
 
                 # Query running models in Ollama
                 local running_models
-                running_models="$(curl -s "http://127.0.0.1:${port}/api/ps" 2>/dev/null | grep -o '"name":"[^"]*"' | cut -d'"' -f4 || true)"
+                running_models="$(curl -s -m 10 "http://127.0.0.1:${port}/api/ps" 2>/dev/null | grep -o '"name":"[^"]*"' | cut -d'"' -f4 || true)"
                 if [[ -n "${running_models}" ]]; then
                     for m in ${running_models}; do
                         log_info "Evicting model '${m}' from VRAM in '${c}' (Ollama port ${port})..."
-                        curl -s "http://127.0.0.1:${port}/api/generate" -d "{\"model\": \"${m}\", \"keep_alive\": 0}" >/dev/null 2>&1 || true
+                        curl -s -m 30 "http://127.0.0.1:${port}/api/generate" -d "{\"model\": \"${m}\", \"keep_alive\": 0}" >/dev/null 2>&1 || true
                     done
                     log_success "Ollama models evicted from VRAM in '${c}'."
                 else
@@ -213,7 +213,7 @@ memory_clean() {
             if service_pid "${c}" comfyui >/dev/null; then
                 local cport; cport="$(tool_port "${c}" comfyui)"
                 # Prompt ComfyUI unload models endpoint if available
-                curl -s -X POST "http://127.0.0.1:${cport}/free" -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
+                curl -s -m 30 -X POST "http://127.0.0.1:${cport}/free" -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
                 log_info "Sent memory release signal to ComfyUI (port ${cport}) in '${c}'."
             fi
         done

@@ -84,12 +84,8 @@ install_comfyui() {
     log_step "Creating Python virtual environment..."
     container_exec "${container}" bash -c "
         set -e
-        if [[ ! -d '${comfy_dir}/.venv' ]]; then
-            python3 -m venv '${comfy_dir}/.venv'
-            echo '     Virtual environment created.'
-        else
-            echo '     Virtual environment already exists (skipping).'
-        fi
+        ${CONTAINER_HELPERS}
+        ensure_python_venv '${comfy_dir}/.venv'
     "
 
     log_step "Installing Python dependencies (large download, this may take a while)..."
@@ -110,7 +106,7 @@ install_comfyui() {
             echo '     Installing xformers (optional)...'
             pip install xformers || echo '     [!] xformers install failed (optional) — continuing without it.'
         else
-            echo '     Note: AMD ROCm or Intel Arc GPUs require manual PyTorch installation inside container shell.'
+            echo '     Note: only NVIDIA GPUs are passed to containers; ComfyUI will run on the CPU.'
         fi
         echo '     [3/3] Installing ComfyUI requirements...'
         pip_install_pkg -r '${comfy_dir}/requirements.txt' 'numpy>=1.25.0,<2.5' 'pillow>=10.1.0,<13.0.0'
@@ -262,10 +258,25 @@ start_comfyui() {
         fi
     fi
 
+    # Without --cpu, ComfyUI stops at startup when there is no GPU. The VRAM modes
+    # cannot be combined with it, so they are dropped.
+    local cpu_only=0
+    if ! container_has_gpu "${container}"; then
+        cpu_only=1
+        log_info "No GPU in '${container}': ComfyUI will run on the CPU (slow)."
+    fi
+
     local start_script="
         set -e
         source '${home_dir}/.comfyui.env' 2>/dev/null || true
         source '${home_dir}/.comfyui.user.env' 2>/dev/null || true
+        if [[ ${cpu_only} == 1 ]]; then
+            args='--cpu'
+            for a in \${COMFYUI_EXTRA_ARGS:-}; do
+                case \"\${a}\" in --cpu|--gpu-only|--highvram|--normalvram|--lowvram|--novram) ;; *) args+=\" \${a}\" ;; esac
+            done
+            COMFYUI_EXTRA_ARGS=\"\${args}\"
+        fi
         source \"\${COMFYUI_VENV}/bin/activate\"
         nohup python3 \"\${COMFYUI_DIR}/main.py\" \
             --listen \"\${COMFYUI_HOST:-127.0.0.1}\" \

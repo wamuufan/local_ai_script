@@ -27,7 +27,7 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 
-# Find script directory reliably (supporting macOS and Linux)
+# Find script directory reliably, also when called through a symlink
 SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
 
 # Source core components
@@ -101,7 +101,8 @@ _release_container_lock() {
 
 _release_all_locks() {
     for ld in "${_ACTIVE_LOCK_DIRS[@]:-}"; do
-        [[ -d "${ld}" ]] || continue
+        # A lock we already released may belong to another localai.sh by now
+        [[ "$(cat "${ld}/pid" 2>/dev/null || true)" == "$$" ]] || continue
         rm -f "${ld}/pid"
         rmdir "${ld}" 2>/dev/null || true
     done
@@ -235,6 +236,11 @@ cmd_install() {
     if [[ "${LOCALAI_WITH_MLX}" == 1 && ! " ${targets[*]//[:,]/ } " == *" ollama "* ]]; then
         die "--with-mlx only applies to ollama, e.g.: localai.sh install --with-mlx llm:ollama"
     fi
+    # Checked up front so that nothing is installed before the command is refused
+    for arg in "${targets[@]}"; do
+        tool="${arg#*:}"
+        [[ ",${tool// /}," == *",all,"* ]] && die "'all' target is not supported for install. Please specify explicit tool names."
+    done
 
     for arg in "${targets[@]}"; do
         local container="${arg%%:*}"
@@ -244,7 +250,6 @@ cmd_install() {
         for tool in "${tool_array[@]}"; do
             tool="${tool// /}"
             [[ -z "${tool}" ]] && continue
-            [[ "${tool}" == "all" ]] && die "'all' target is not supported for install. Please specify explicit tool names."
             run_install "${container}" "${tool}"
         done
         _release_container_lock "${container}"
@@ -306,6 +311,7 @@ cmd_uninstall() {
             "uninstall_${tool}" "${container}"
             if (( purge == 1 )); then purge_tool_files "${container}" "${tool}"; fi
             state_clear "${container}" "${tool}"
+            remove_desktop_entries "${container}" "${tool}"
             for p in $(tool_data_paths "${container}" "${tool}"); do
                 log_info "Kept your data: ${BASE_DIR}/${container}/${p} ($(path_size "${container}" "${p}"))"
             done
@@ -398,7 +404,7 @@ cmd_logs() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -n|--lines)
-                if [[ $# -lt 2 || -z "${2:-}" || ! "${2}" =~ ^[0-9]+$ || "${2}" -le 0 ]]; then
+                if [[ ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
                     die "Option '$1' requires a positive integer argument."
                 fi
                 lines="$2"
@@ -692,6 +698,7 @@ $(_help_tool_list)
       Update tool(s) to their latest release. A failed update of a Python based
       tool is undone automatically.
       ${DIM}Options:${RESET}
+        ${CYAN}--force${RESET}                                       : Update even if the latest version is already installed.
         ${CYAN}--ignore-requires-python${RESET}                      : Ignore Python version constraints during pip install.
 
   ${CYAN}start${RESET}           <container>:<tool1,tool2,...> [<container2>:<tool3,...>]
@@ -784,6 +791,10 @@ main() {
     if [[ $# -eq 0 ]]; then
         log_info "Use '${CYAN}-h${RESET}' or '${CYAN}--help${RESET}' for usage information."
         exit 1
+    fi
+
+    if [[ -n "${LOCALAI_CONFIG:-}" && ! -f "${LOCALAI_CONFIG}" ]]; then
+        log_warn "LOCALAI_CONFIG points to a missing file, so it is ignored: ${LOCALAI_CONFIG}" >&2
     fi
 
     local cmd="${1}"

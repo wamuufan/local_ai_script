@@ -29,6 +29,7 @@ case "$1" in
         elif [[ "$*" != *localai.viewer* ]]; then awk '{ print $1 }' "$T/containers"; fi ;;
     container) [[ -n "$(kind "$3")" ]] ;;
     image) exit 0 ;;
+    unshare) shift; exec "$@" ;;
     create)
         while [[ "$1" != "--name" ]]; do shift; done
         echo "$2 ours" >> "$T/containers"; echo "$*" > "$T/created" ;;
@@ -64,7 +65,11 @@ EOF
 cat > "$T/stub/curl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *install.sh*) echo 'touch "$T/ollama-downloaded"' ;;
+    *install.sh*) [[ "${OFFLINE:-0}" == 0 ]] || exit 6; echo 'touch "$T/ollama-downloaded"' ;;
+    *transcriptions*)
+        printf '%s\n' "$@" > "$T/request"
+        while [[ "$1" != -o ]]; do shift; done
+        echo "${REPLY_TEXT:-hello}" > "$2"; exit "${REQUEST_FAIL:-0}" ;;
     *localhost*) exit 0 ;;
     *) exit 1 ;;
 esac
@@ -140,6 +145,16 @@ L start llm:demo;           check "no double start" out "already running"
 L rollback llm:demo -y;     check "rollback refuses without a snapshot" out "No previous version"
 L stop llm:demo;            check "stops its own process" not alive "$pid"
 
+echo "Links that lead out of the container"
+mkdir -p "$T/outside" "$C/demo/data/real"; ln -s "$C/demo/data/real" "$C/demo/data/inside"
+L start llm:demo; L stop llm:demo
+L start llm:demo;           check "no warning for links inside" not out "lead outside"
+L stop llm:demo; ln -s "$T/outside" "$C/demo/data/models"
+L start llm:demo;           check "outside link is reported" out "demo/data/models -> $T/outside"
+check "inside link is not"  not out "data/inside ->"
+check "and the tool still starts" out "demo started"
+L stop llm:demo; rm "$C/demo/data/models" "$C/demo/data/inside"
+
 echo "Updates"
 export DEMO_FAIL=1
 L update llm:demo;          check "failed update is undone" grep -q 1.0 "$C/demo/.venv/version"
@@ -167,6 +182,9 @@ printf '#!/usr/bin/env bash\necho "ollama version is 9.9.9"\n' > "$T/stub/ollama
 mkdir -p "$C/.ollama/models"; touch "$C/.ollama/ollama.env"
 L update llm:ollama;        check "no download when current" test ! -e "$T/ollama-downloaded"
 L update --force llm:ollama; check "--force downloads" test -e "$T/ollama-downloaded"
+OFFLINE=1 L update --force llm:ollama
+check "a failed download is not called a success" out "could not be downloaded"
+check "and leaves Ollama usable" grep -q '^status=installed' "$C/.localai/state/ollama"
 check "no MLX engine unless asked for" not grep -q mlx "$T/sudo.log"
 L install --with-mlx llm:demo; check "--with-mlx is refused for other tools" out "only applies to ollama"
 sed -i 's/^_install_ollama_mlx() {/_install_ollama_mlx() { echo mlx >> "$T\/mlx"; return "${MLX_FAIL:-0}";/; s/container_has_gpu "${container}"/true/' "$T/proj/bin/tools/ollama.sh"
@@ -179,6 +197,43 @@ check "Ollama stays usable if that fails" grep -q '^status=installed' "$C/.local
 echo cid-2 > "$T/cid"
 L status llm:ollama;        check "noticed when the container was re-created" out "partly installed"
 
+echo "Transcription"
+mkdir -p "$C/whisper/.venv/bin" "$C/whisper/.venv/lib/python3.14/site-packages/speaches-0.1.0.dist-info"
+touch "$C/whisper/.venv/bin/activate"
+printf '#!/usr/bin/env bash\nexec sleep 300\n' > "$T/stub/uvicorn"; chmod +x "$T/stub/uvicorn"
+audio="$T/a, b;\"c\".mp3"; touch "$audio"
+L transcribe llm:whisper "$audio";            check "refused without a model" out "No Whisper model is selected"
+echo 'export WHISPER_MODEL="org/small"' > "$C/.whisper.user.env"
+L transcribe llm:whisper "$audio" --format text
+check "result saved"                          grep -q hello "$audio.text"
+check "special characters in the file name are quoted" grep -qF 'file=@"'"$T"'/a, b;\"c\".mp3"' "$T/request"
+check "the temporary server is stopped again" test ! -e "$C/.run/whisper.pid"
+REQUEST_FAIL=22 REPLY_TEXT=oops L transcribe llm:whisper "$audio" --format text
+check "a failure is reported"                 out "oops"
+check "and keeps the earlier result"          grep -q hello "$audio.text"
+L transcribe llm:whisper "$audio" --lang;     check "option without a value" out "requires a value"
+L model pull llm:whisper "x'; touch $T/pwned; '"; check "bad model names rejected" out "Invalid model name"
+
+echo "ComfyUI without a GPU"
+mkdir -p "$C/comfyui/.venv/bin"; touch "$C/comfyui/main.py" "$C/comfyui/.venv/bin/activate"
+printf 'export COMFYUI_DIR="%s"\nexport COMFYUI_VENV="%s"\n' "$C/comfyui" "$C/comfyui/.venv" > "$C/.comfyui.env"
+printf '#!/usr/bin/env bash\necho "$*" > "$T/python-args"\nexec sleep 300\n' > "$C/comfyui/python3"; chmod +x "$C/comfyui/python3"
+echo "PATH=\"$C/comfyui:\$PATH\"" > "$C/comfyui/.venv/bin/activate"
+printf '#!/usr/bin/env bash\n[[ "${HAS_GPU:-0}" == 1 ]]\n' > "$T/stub/nvidia-smi"; chmod +x "$T/stub/nvidia-smi"
+cp "$T/proj/localai.conf" "$T/fast.conf"; sed -i 's/^MEMORY_STRATEGY=.*/MEMORY_STRATEGY=high_performance_pinned/' "$T/fast.conf"
+L -c "$T/fast.conf" start llm:comfyui; L stop llm:comfyui
+check "uses --cpu and drops --highvram" grep -q -- '--cpu --preview-method auto$' "$T/python-args"
+HAS_GPU=1 L -c "$T/fast.conf" start llm:comfyui; L stop llm:comfyui
+check "arguments are untouched with a GPU" grep -q -- '8188 --highvram --preview-method auto$' "$T/python-args"
+rm -rf "$T/stub/nvidia-smi" "$C/comfyui" "$C/whisper" "$C/.comfyui.env"
+
+echo "Locks"
+L_LOCK='SCRIPT_DIR="$1"; set -- ; source <(sed "/^trap /d; /^main \"/d; /^SCRIPT_DIR=/d" "$SCRIPT_DIR/localai.sh"); _acquire_container_lock llm; _release_container_lock llm; mkdir "$HOME/.local/containers/llm/.container.lock.d"; echo 1 > "$HOME/.local/containers/llm/.container.lock.d/pid"; _release_all_locks'
+bash -c "$L_LOCK" _ "$T/proj" > "$T/out" 2>&1
+check "someone else's lock is left alone" test -d "$C/.container.lock.d"
+rm -rf "$C/.container.lock.d"
+L install llm:demo,all; check "'all' is refused before anything is installed" out "not supported for install"
+
 echo "Containers"
 L container rm my-fedora -y; check "foreign container is not removed" test ! -e "$T/removed"
 L status;                    check "foreign container is not listed" not out my-fedora
@@ -188,6 +243,15 @@ BOOTSTRAP_FAIL=1 L container new fresh
 check "failed creation leaves nothing behind" not grep -q '^fresh ' "$T/containers"
 L container new fresh;       check "creation works" grep -q '^fresh ours' "$T/containers"
 check "only its own home is shared" test "$(grep -o -- '--volume' "$T/created" | wc -l)" = 1
+apps="$HOME/.local/share/applications"; mkdir -p "$apps"
+touch "$apps/localai-fresh-demo.desktop" "$apps/localai-fresh-2-demo.desktop"
+L container rm fresh -y
+check "its launchers are removed" test ! -e "$apps/localai-fresh-demo.desktop"
+check "launchers of similarly named containers stay" test -e "$apps/localai-fresh-2-demo.desktop"
+mkdir -p "$HOME/.local/containers/fresh/.localai/state"
+echo status=installed > "$HOME/.local/containers/fresh/.localai/state/ollama"
+L container new fresh;       check "says what to install again" out "localai.sh install fresh:ollama"
+L container rm fresh -y --purge; check "--purge deletes the home" test ! -e "$HOME/.local/containers/fresh"
 
 echo "Migration from Distrobox"
 echo keep > "$HOME/.local/containers/old1/file"
@@ -237,6 +301,10 @@ sed -i 's/^MEMORY_STRATEGY=.*/MEMORY_STRATEGY=high_performance_pinned/' "$T/proj
 conf ollama > "$T/out"; check "editing MEMORY_STRATEGY by hand works" out 'OLLAMA_KEEP_ALIVE="-1"'
 L config profile balanced;   conf ollama > "$T/out"; check "config profile works" out 'OLLAMA_KEEP_ALIVE="5m"'
 sed -i 's/^\[ollama\]/[ollama]\nOLLAMA_KEEP_ALIVE=7m/' "$T/proj/localai.conf"
+printf '[ollama]\r\nOLLAMA_HOST=127.0.0.1:1234\r\n' > "$T/crlf.conf"
+( SCRIPT_DIR="$T/proj"; source "$T/proj/bin/common.sh"; source "$T/proj/bin/config.sh"; extract_tool_config "$T/crlf.conf" ollama ) > "$T/out"
+check "files with Windows line endings work" out '127.0.0.1:1234"'
+LOCALAI_CONFIG=/nonexistent L config show; check "missing LOCALAI_CONFIG is reported" out "missing file"
 L config show;               check "overrides are reported" out "[ollama] OLLAMA_KEEP_ALIVE=7m"
 L help;                      check "new tools appear in help" out "demo"
 L info llm:demo;             check "info" out "Version:"

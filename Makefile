@@ -1,9 +1,10 @@
 SHELL := /usr/bin/env bash
-SHELL_FILES := localai.sh $(wildcard bin/*.sh) $(wildcard bin/tools/*.sh)
+SHELL_FILES := localai.sh $(wildcard bin/*.sh) $(wildcard bin/tools/*.sh) tests/run.sh
 
 .PHONY: test check-syntax lint
 
 test: check-syntax
+	@bash tests/run.sh
 
 check-syntax:
 	@echo "Checking syntax across bash files..."

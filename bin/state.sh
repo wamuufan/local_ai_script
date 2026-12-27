@@ -261,7 +261,30 @@ run_start() {
             return 0
         fi
     fi
+    warn_outside_links "${container}" "${tool}"
     "start_${tool}" "${container}"
+}
+
+# A container sees only its own home directory. Links in a tool's folders that lead
+# to other places on this computer (e.g. a shared models folder) are broken inside.
+warn_outside_links() {
+    local container="$1" tool="$2" home p link target
+    local -a found=()
+    home="$(realpath "${BASE_DIR}/${container}")" || return 0
+    for p in $(tool_all_paths "${container}" "${tool}"); do
+        while IFS= read -r -d '' link; do
+            # Links to nowhere are not our business, and system paths exist inside too
+            target="$(realpath -e "${link}" 2>/dev/null)" || continue
+            case "${target}/" in "${home}"/*|/usr/*|/etc/*|/dev/*|/proc/*) continue ;; esac
+            found+=("${link} -> ${target}")
+        done < <(find "${BASE_DIR}/${container}/${p}" -maxdepth 5 \
+                     \( -name '.venv*' -o -name .git -o -name node_modules \) -prune -o -type l -print0 2>/dev/null)
+    done
+    (( ${#found[@]} > 0 )) || return 0
+    log_warn "${tool}: these links lead outside the container's home, so ${tool} cannot use them there:"
+    printf '            %s\n' "${found[@]:0:10}"
+    if (( ${#found[@]} > 10 )); then printf '            ... and %d more\n' $(( ${#found[@]} - 10 )); fi
+    log_info "Move the real files into ${BASE_DIR}/${container} and link to them from the old place instead."
 }
 
 # ------------------------------------------------------------------------------

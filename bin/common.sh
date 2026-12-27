@@ -430,12 +430,11 @@ ensure_base_packages() {
     (( ${#pkgs[@]} == 0 )) && return 0
     container_exec "${container}" bash -c "
         set -e
-        export DEBIAN_FRONTEND=noninteractive
+        # Names provided by an installed package count too (libglib2.0-0 is libglib2.0-0t64 now)
+        installed=\" \$(dpkg-query -W -f='\${db:Status-Status} \${Package} \${Provides}\n' 2>/dev/null | sed -n 's/^installed //p' | tr ',\n' '  ') \"
         needed=()
         for p in ${pkgs[*]}; do
-            if ! dpkg-query -W -f='\${Status}' \"\$p\" 2>/dev/null | grep -q 'ok installed'; then
-                needed+=(\"\$p\")
-            fi
+            [[ \"\$installed\" == *\" \$p \"* ]] || needed+=(\"\$p\")
         done
         if (( \${#needed[@]} == 0 )); then
             echo '     All ${#pkgs[@]} required system packages are already installed (skipping apt).'
@@ -445,7 +444,8 @@ ensure_base_packages() {
         echo '     Refreshing package index (apt-get update)...'
         sudo apt-get update -q -o Acquire::Languages=none
         echo \"     Downloading and installing \${#needed[@]} package(s)...\"
-        sudo apt-get install -y -q \"\${needed[@]}\"
+        # sudo drops exported variables, so set it on the other side
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \"\${needed[@]}\"
     "
 }
 
@@ -457,12 +457,13 @@ ensure_base_packages() {
 readonly CONTAINER_HELPERS='
 ensure_python_venv() {
     local venv_dir="$1"
-    if [[ -x "${venv_dir}/bin/python" ]]; then
+    if "${venv_dir}/bin/python" -m pip --version &>/dev/null; then
         echo "     Python virtual environment already present at ${venv_dir} (skipping)."
         return 0
     fi
+    # --clear: an interrupted or outdated environment cannot be repaired in place
     echo "     Creating Python virtual environment at ${venv_dir}..."
-    python3 -m venv "${venv_dir}"
+    python3 -m venv --clear "${venv_dir}"
     echo "     Virtual environment created."
 }
 pip_install_pkg() {

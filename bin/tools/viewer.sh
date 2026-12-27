@@ -71,7 +71,12 @@ is_installed_viewer() {
 update_viewer() {
     log_header "Updating Viewer → $1"
     _ensure_base_image
-    _build_viewer_image --no-cache || die "The viewer image could not be rebuilt; the old one is still in use."
+    local old new
+    old="$(podman image inspect -f '{{.Id}}' "${VIEWER_IMAGE}" 2>/dev/null || true)"
+    _build_viewer_image || die "The viewer image could not be rebuilt; the old one is still in use."
+    new="$(podman image inspect -f '{{.Id}}' "${VIEWER_IMAGE}" 2>/dev/null || true)"
+    # The replaced image (2 GB) would stay behind without a name
+    if [[ -n "${old}" && "${old}" != "${new}" ]]; then podman rmi "${old}" >/dev/null 2>&1 || true; fi
     log_success "Viewer updated."
 }
 
@@ -80,8 +85,7 @@ uninstall_viewer() {
     log_header "Uninstalling Viewer ← ${container}"
     stop_viewer "${container}"
     remove_app_files "${container}" viewer
-    rm -f "${HOME}/.local/share/applications/localai-${container}-"*.desktop
-    update-desktop-database "${HOME}/.local/share/applications" 2>/dev/null || true
+    remove_desktop_entries "${container}"
     for f in "${BASE_DIR}"/*/.localai/viewer; do [[ -f "${f}" ]] && used=true; done
     if [[ "${used}" == "false" ]]; then podman rmi "${VIEWER_IMAGE}" >/dev/null 2>&1 || true; fi
     log_success "Viewer uninstalled from '${container}'."
@@ -147,6 +151,19 @@ open_viewer_window() {
     log_success "Window opened."
 }
 
+# remove_desktop_entries <container> [tool...]   (no tools: all of them)
+# Exact names only: "localai-llm-*" would also match a container called "llm-2".
+remove_desktop_entries() {
+    local container="$1" dir="${HOME}/.local/share/applications" t; shift
+    # shellcheck disable=SC2046
+    (( $# > 0 )) || set -- $(get_supported_tools)
+    for t in "$@"; do rm -f "${dir}/localai-${container}-${t}.desktop"; done
+    update-desktop-database "${dir}" >/dev/null 2>&1 || true
+}
+
+# First file with the given name, or nothing
+_find_icon() { find "$1" -name "$2" -print -quit 2>/dev/null || true; }
+
 ensure_viewer_desktop_entry() {
     local container="$1"
     local tool="$2"
@@ -162,15 +179,15 @@ ensure_viewer_desktop_entry() {
         local found_icon=""
         case "${tool}" in
             comfyui)
-                found_icon="$(find "${home_dir}/comfyui" -name "comfy-icon-192.png" 2>/dev/null | head -n 1)"
-                [[ -z "${found_icon}" ]] && found_icon="$(find "${home_dir}/comfyui" -name "favicon.ico" 2>/dev/null | head -n 1)"
+                found_icon="$(_find_icon "${home_dir}/comfyui" "comfy-icon-192.png")"
+                [[ -z "${found_icon}" ]] && found_icon="$(_find_icon "${home_dir}/comfyui" "favicon.ico")"
                 ;;
             openwebui)
-                found_icon="$(find "${home_dir}/.openwebui" -name "logo.png" 2>/dev/null | head -n 1)"
-                [[ -z "${found_icon}" ]] && found_icon="$(find "${home_dir}/.openwebui" -name "favicon.png" 2>/dev/null | head -n 1)"
+                found_icon="$(_find_icon "${home_dir}/.openwebui" "logo.png")"
+                [[ -z "${found_icon}" ]] && found_icon="$(_find_icon "${home_dir}/.openwebui" "favicon.png")"
                 ;;
             iopaint)
-                found_icon="$(find "${home_dir}/iopaint" -name "*.png" 2>/dev/null | head -n 1)"
+                found_icon="$(_find_icon "${home_dir}/iopaint" "*.png")"
                 ;;
         esac
 

@@ -94,7 +94,9 @@ install_ollama() {
             exit 0
         fi
         # Note: Official installer is executed inside the isolated container home
-        curl -fsSL https://ollama.com/install.sh | sh
+        # Fetched first: a failed download must not look like a successful run
+        installer=\$(curl -fsSL https://ollama.com/install.sh)
+        sh -c \"\${installer}\"
     "
 
     mkdir -p "${home_dir}/.ollama/models"
@@ -178,18 +180,27 @@ update_ollama() {
     if [[ -f "$(_ollama_mlx_marker "${container}")" ]]; then with_mlx=1; fi
     steps_begin $(( 2 + with_mlx ))
     log_step "Downloading and installing latest Ollama release (progress bar below)..."
+    local rc=0
     container_exec "${container}" bash -c "
         set -e
         old=\$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1 || true)
         echo \"     Current version: \${old:-unknown}\"
-        curl -fsSL https://ollama.com/install.sh | sh
+        installer=\$(curl -fsSL https://ollama.com/install.sh) || exit 75
+        sh -c \"\${installer}\"
         new=\$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1 || true)
         if [[ \"\${old}\" == \"\${new}\" ]]; then
             echo \"     Ollama is already up to date (\${new}).\"
         else
             echo \"     Ollama upgraded: \${old:-unknown} → \${new:-unknown}\"
         fi
-    "
+    " || rc=$?
+    if (( rc == 75 )); then
+        # Nothing was changed yet, so the installed version stays usable
+        _PENDING_OP=""
+        state_set "${container}" ollama "status=installed"
+        die "The Ollama installer could not be downloaded. The installed version was not changed."
+    fi
+    (( rc == 0 )) || die "The Ollama installer failed."
     if (( with_mlx == 1 )); then
         log_step "Updating the MLX engine for NVFP4 models (1.1 GB, progress bar below)..."
         # Ollama itself is fine without it, so this is not a failed update

@@ -117,12 +117,11 @@ update_whisper() {
         old=\$(pip show speaches 2>/dev/null | grep '^Version:' | awk '{print \$2}')
         echo \"     Current speaches version: \${old:-unknown}\"
         pip_install_pkg --upgrade audioop-lts git+https://github.com/speaches-ai/speaches.git huggingface_hub
+        # The version number rarely changes between commits, and pip keeps the old
+        # code when it is the same
+        pip_install_pkg --force-reinstall --no-deps git+https://github.com/speaches-ai/speaches.git
         new=\$(pip show speaches 2>/dev/null | grep '^Version:' | awk '{print \$2}')
-        if [[ \"\${old}\" == \"\${new}\" ]]; then
-            echo \"     speaches is already up to date (\${new}).\"
-        else
-            echo \"     speaches upgraded: \${old:-unknown} → \${new}\"
-        fi
+        echo \"     speaches: \${old:-unknown} → \${new} (latest source)\"
     "
     log_step "Checking if a restart is needed..."
     if [[ "$(get_tool_status_in_container "${container}" whisper)" == running* ]]; then
@@ -141,6 +140,8 @@ pull_model_whisper() {
     if [[ -z "${model}" ]]; then
         die "Model name is required! (e.g., Systran/faster-whisper-large-v3, Systran/faster-whisper-small)"
     fi
+    # The name ends up in shell commands and in an environment file
+    [[ "${model}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "Invalid model name: '${model}'"
 
     local home_dir="${BASE_DIR}/${container}"
     local whisper_dir="${home_dir}/whisper"
@@ -319,51 +320,75 @@ transcribe_whisper() {
     local format="json"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --language|--lang) lang="$2"; shift 2 ;;
-            --format) format="$2"; shift 2 ;;
-            *) log_warn "Unknown transcribe arg: $1"; shift ;;
+            --language|--lang|--format)
+                [[ -n "${2:-}" ]] || die "Option '$1' requires a value."
+                if [[ "$1" == "--format" ]]; then format="$2"; else lang="$2"; fi
+                shift 2
+                ;;
+            *) die "Unknown option for transcribe: $1" ;;
         esac
     done
+    case "${format}" in
+        json|verbose_json|text|srt|vtt) ;;
+        *) die "Unknown format: '${format}'. Choose from: json, verbose_json, text, srt, vtt" ;;
+    esac
 
-    # Get port
-    local home_dir="${BASE_DIR}/${container}"
-    local user_env="${home_dir}/.whisper.user.env"
-    local target_port="8083"
-    local target_model=""
-    if [[ -f "${user_env}" ]]; then
-        local env_port; env_port="$(awk -F'=' '/^[ \t]*export[ \t]+WHISPER_PORT=/ {gsub(/"/, "", $2); print $2}' "${user_env}" | tail -n 1)"
-        [[ -n "${env_port}" && "${env_port}" =~ ^[0-9]+$ ]] && target_port="${env_port}"
-        target_model="$(awk -F'=' '/^[ \t]*export[ \t]+WHISPER_MODEL=/ {gsub(/"/, "", $2); print $2}' "${user_env}" | tail -n 1)"
-    fi
-
-    # Check if running
-    local status; status="$(get_tool_status_in_container "${container}" "whisper")"
-    if [[ "${status}" == "not installed" ]]; then
-        die "Whisper is not installed in '${container}'. Install it first: localai.sh install ${container}:whisper"
-    elif [[ "${status}" == "stopped" ]]; then
+    require_installed "${container}" whisper
+    local started=0
+    if ! service_pid "${container}" whisper >/dev/null; then
         log_info "Whisper is currently stopped. Starting it temporarily for transcription..."
         start_whisper "${container}"
+        started=1
+    fi
+
+    local rc=0
+    _transcribe_request "${container}" "${file}" "${format}" "${lang}" || rc=$?
+    if (( started == 1 )); then stop_whisper "${container}" || true; fi
+    return "${rc}"
+}
+
+# _transcribe_request <container> <file> <format> <lang>   (the service is running)
+_transcribe_request() {
+    local container="$1" file="$2" format="$3" lang="$4"
+
+    # Read after the start, which writes the current localai.conf values
+    local user_env="${BASE_DIR}/${container}/.whisper.user.env" target_model="" target_port
+    target_port="$(tool_port "${container}" whisper)"
+    if [[ -f "${user_env}" ]]; then
+        target_model="$(awk -F'=' '/^[ \t]*export[ \t]+WHISPER_MODEL=/ {gsub(/"/, "", $2); print $2}' "${user_env}" | tail -n 1)"
+    fi
+    if [[ -z "${target_model}" ]]; then
+        log_error "No Whisper model is selected. Download one first: localai.sh model pull ${container}:whisper Systran/faster-whisper-small"
+        return 1
+    fi
+    local base_url="http://localhost:${target_port}/v1"
+    if ! curl -sf -m 5 "${base_url}/models" >/dev/null 2>&1; then
+        wait_for_service "${base_url}/models" 120 whisper || return 1
     fi
 
     local fsize; fsize="$(du -h "${file}" 2>/dev/null | awk '{print $1}')" || fsize="?"
     log_step "Sending audio (${fsize}) to Whisper for transcription..."
-    log_info "Model: ${target_model:-default} | Format: ${format}${lang:+ | Language: ${lang}}"
+    log_info "Model: ${target_model} | Format: ${format}${lang:+ | Language: ${lang}}"
     log_info "First request may take longer while the model is loaded into memory."
-    local outfile="${file}.${format}"
-    local curl_cmd=(curl -sS --fail-with-body -X POST "http://localhost:${target_port}/v1/audio/transcriptions"
-                    -F "file=@${file}"
-                    -F "model=${target_model}"
-                    -F "response_format=${format}"
-                    -o "${outfile}")
-    [[ -n "${lang}" ]] && curl_cmd+=(-F "language=${lang}")
+    # Written aside first, so a failed request does not destroy an earlier result
+    local outfile="${file}.${format}" partial="${file}.${format}.part"
+    # Quoted for curl, which would otherwise split names at "," and ";"
+    local quoted="${file//\\/\\\\}"; quoted="${quoted//\"/\\\"}"
+    local -a curl_cmd=(curl -sS --fail-with-body -X POST "${base_url}/audio/transcriptions"
+                       -F "file=@\"${quoted}\""
+                       --form-string "model=${target_model}"
+                       --form-string "response_format=${format}"
+                       -o "${partial}")
+    [[ -n "${lang}" ]] && curl_cmd+=(--form-string "language=${lang}")
 
     if ! run_with_spinner "Transcribing $(basename "${file}")" "${curl_cmd[@]}"; then
         log_error "Transcription request failed. Server response:"
-        [[ -f "${outfile}" ]] && head -c 2000 "${outfile}" >&2 && echo >&2
-        rm -f "${outfile}"
+        [[ -f "${partial}" ]] && head -c 2000 "${partial}" >&2 && echo >&2
+        rm -f "${partial}"
         log_info "Check server logs: localai.sh logs ${container}:whisper"
-        exit 1
+        return 1
     fi
 
+    mv -f "${partial}" "${outfile}" || return 1
     log_success "Transcription saved to: ${outfile}"
 }

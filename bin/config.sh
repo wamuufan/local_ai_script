@@ -45,7 +45,7 @@ get_config_value() {
     [[ ! -f "${conf_file}" ]] && return 1
 
     awk -v section="${section}" -v target_key="${key}" '
-        BEGIN { sec = "^[ \t]*\\[" section "\\][ \t]*$" }
+        BEGIN { sec = "^[ \t]*\\[" section "\\][ \t\r]*$" }
         $0 ~ sec { flag=1; next }
         /^[ \t]*\[/ && flag { flag=0; next }
         flag && /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=/ {
@@ -213,7 +213,7 @@ extract_tool_config() {
 
         # Parse INI section; user entries will override any preceding strategy exports
         awk -v section="${section}" '
-            BEGIN { sec = "^[ \t]*\\[" section "\\][ \t]*$" }
+            BEGIN { sec = "^[ \t]*\\[" section "\\][ \t\r]*$" }
             $0 ~ sec { flag=1; next }
             /^[ \t]*\[/ && flag { flag=0; next }
             flag && /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=/ {
